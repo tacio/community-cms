@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "community-cms",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "./public" },
+  // The database is created on the first deploy, and Wrangler writes its id here.
+  "d1_databases": [{ "binding": "DB", "database_name": "community-cms" }],
+  // Hourly: event reminders, waitlists, clean-up.
+  "triggers": { "crons": ["7 * * * *"] },
+  "observability": { "enabled": true }
+  // Optional: store uploads in R2 instead of the database (allows files up to 25 MB).
+  // R2 has a free tier but Cloudflare asks for a payment method to enable it.
+  // "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "community-cms-media" }]
+}
