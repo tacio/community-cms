@@ -1,0 +1,187 @@
+/// Fixed pages, with a menu and earlier versions.
+namespace pages
+
+@derive(std.Json)
+priv struct Page {
+    id: i64 = 0
+    slug: str = ""
+    title: str = ""
+    body: str = ""
+    published: i64 = 1
+    members_only: i64 = 0
+    in_menu: i64 = 1
+    position: i64 = 0
+    updated_at: i64 = 0
+}
+@derive(std.Json)
+priv struct Version { id: i64, title: str, body: str, created_at: i64, name: Option<str> }
+@derive(std.Json)
+priv struct Title { title: str }
+
+priv const FIND: str = "SELECT * FROM pages WHERE id = ?"
+
+priv fn form(c: cms.Ctx, p: Page) -> html.Html {
+    markup"""
+    <form method="post" class="stack">
+    ${ui.field(c.t("Title"), "title", value: p.title.clone(), required: true)}
+    ${ui.editor(c, c.t("Text"), "body", value: p.body.clone(), rows: 18)}
+    ${ui.audience(c, p.members_only)}
+    ${ui.check(c.t("Show in the menu"), "in_menu", p.in_menu == 1)}
+    ${ui.field(c.t("Position in the menu"), "position", value: "${p.position}", kind: "number", least: .Some(0))}
+    ${ui.check(c.t("Published"), "published", p.published == 1)}
+    <button>${c.t("Save")}</button>
+    </form>
+    """
+}
+
+/// Saves the form, keeps a copy as a version, and answers the address of the page. 0 makes a new page.
+priv fn save(c: cms.Ctx, id: i64) -> str needs { cms.Host } fails { cms.Stop } {
+    let f = c.form()
+    let title = f.text("title", required: true)?
+    let body = f.body("body")?
+    // The address stays the same when the title changes, so links keep working.
+    let slug = if id == 0 { db.unique_slug("pages", title)? } else { "" }
+    let sql = if id == 0 {
+        "INSERT INTO pages (title, body, published, members_only, in_menu, position, updated_at, slug) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
+    } else {
+        "UPDATE pages SET title = ?, body = ?, published = ?, members_only = ?, in_menu = ?, position = ?, updated_at = ? WHERE id = ? RETURNING *"
+    }
+    let q = db.sql(sql).text(title).text(body).flag(f.on("published")).flag(f.on("members_only")).flag(f.on("in_menu")).int(f.number("position")? ?? 0).int(c.now)
+    let saved: Page = if id == 0 { q.text(slug).found()? } else { q.int(id).found()? }
+    let _ = db.sql("INSERT INTO page_revisions (page_id, title, body, user_id, created_at) VALUES (?, ?, ?, ?, ?)")
+        .int(saved.id).text(title).text(body).int(c.user_id()).int(c.now).run()?
+    c.audit("page.save", title)?
+    saved.slug.clone()
+}
+
+pub layer Pages: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "pages"
+            name: "Pages"
+            description: "Fixed pages, such as “About us”, with a menu and earlier versions."
+            permissions: [cms.Permission { key: "pages.manage", label: "Create and edit pages", roles: ["editor"] }]
+            admin_nav: [cms.NavItem { href: "/admin/pages", label: "Pages", permission: "pages.manage" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE pages (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL,
+                  published INTEGER NOT NULL, members_only INTEGER NOT NULL, in_menu INTEGER NOT NULL, position INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE page_revisions (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+                  title TEXT NOT NULL, body TEXT NOT NULL, user_id INTEGER, created_at INTEGER NOT NULL
+                )
+                """,
+                "CREATE INDEX page_revisions_page ON page_revisions(page_id)",
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn menu(c: cms.Ctx) -> Vec<cms.NavItem> fails { cms.Stop } {
+        let rows: Vec<Page> = db.sql("SELECT * FROM pages WHERE published = 1 AND in_menu = 1 AND members_only <= ? ORDER BY position, title LIMIT 12")
+            .flag(c.logged_in()).all()?
+        rows.map { p => cms.NavItem { href: "/pages/${p.slug}", label: p.title.clone() } }
+    }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if !c.on("GET", "/{slug}") { fail .NotFound }
+        let p: Page = db.sql("SELECT * FROM pages WHERE slug = ?").text(c.arg(0)).found()?
+        let editor = c.can("pages.manage")
+        if p.published == 0 && !editor { fail .NotFound }
+        if p.members_only == 1 && !c.logged_in() { fail .Denied }
+        ui.page(mut c, p.title, markup"""
+            <article class="narrow">
+            ${ui.heading(p.title, actions: ui.when(editor, ui.link_button("/admin/pages/${p.id}", c.t("Edit"), true)))}
+            ${ui.when(p.published == 0, ui.badge(c.t("Draft"), "warn"))}
+            ${ui.prose(p.body)}
+            </article>
+            """)?
+    }
+
+    fn admin(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        c.must("pages.manage")?
+        if c.on("GET", "/") {
+            let rows: Vec<Page> = db.sql("SELECT * FROM pages ORDER BY position, title").all()?
+            let title = c.t("Pages")
+            let list = rows.map { p =>
+                let draft = ui.when(p.published == 0, ui.badge(c.t("Draft"), "warn"))
+                markup"<li><div><a href='/admin/pages/${p.id}'>${p.title}</a><br><span class='meta'>/pages/${p.slug} · ${ui.date_time(c, p.updated_at)}</span></div>$draft</li>"
+            }
+            return ui.admin_page(mut c, title, markup"""
+                ${ui.heading(title, actions: ui.link_button("/admin/pages/new", c.t("New page")))}
+                ${ui.when(rows.len() == 0, ui.empty(c.t("No pages yet. “About us” is a good first one.")))}
+                <ul class="list">$list</ul>
+                """)?
+        }
+        if c.on("GET", "/new") {
+            let title = c.t("New page")
+            return ui.admin_page(mut c, title, markup"${ui.heading(title)}${form(c, Page {})}")?
+        }
+        if c.on("POST", "/new") { return c.go("/pages/${save(c, 0)?}") }
+
+        if c.on("GET", "/{id}") {
+            let p: Page = db.sql(FIND).int(c.id()).found()?
+            let versions: Vec<Version> = db.sql("""
+                SELECT r.*, u.name FROM page_revisions r LEFT JOIN users u ON u.id = r.user_id WHERE r.page_id = ? ORDER BY r.id DESC LIMIT 20
+                """).int(p.id).all()?
+            let title = p.title.clone()
+            // ?version=… fills the form with an earlier text. Nothing changes until it is saved.
+            let wanted = c.query("version")
+            let earlier = false
+            for v in versions {
+                if "${v.id}" == wanted {
+                    p.title = v.title.clone()
+                    p.body = v.body.clone()
+                    earlier = true
+                }
+            }
+            let delete = ui.action("/admin/pages/${p.id}/delete", c.t("Delete"), kind: "danger", confirm: c.t("Delete this page and its earlier versions?"))
+            let list = versions.map { v =>
+                markup"<li><a href='?version=${v.id}'>${ui.date_time(c, v.created_at)}</a><span class='meta'>${v.name ?? ""}</span></li>"
+            }
+            return ui.admin_page(mut c, title, markup"""
+                ${ui.heading(title, actions: markup"${ui.link_button("/pages/${p.slug}", c.t("View"), true)}$delete")}
+                ${ui.when(earlier, markup"<p class='flash'>${c.t("This is an earlier version. Save to bring it back.")}</p>")}
+                ${form(c, p)}
+                <section><h2>${c.t("Earlier versions")}</h2><ul class="list">$list</ul></section>
+                """)?
+        }
+        if c.on("POST", "/{id}") {
+            let slug = save(c, c.id())?
+            c.flash(c.t("Saved."))
+            return c.go("/pages/$slug")
+        }
+        if c.on("POST", "/{id}/delete") {
+            let gone: Title = db.sql("DELETE FROM pages WHERE id = ? RETURNING title").int(c.id()).found()?
+            c.audit("page.delete", gone.title)?
+            return c.go("/admin/pages")
+        }
+        fail .NotFound
+    }
+
+    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Page> = db.sql("""
+            SELECT * FROM pages WHERE published = 1 AND members_only <= ?1
+            AND (instr(lower(title), lower(?2)) OR instr(lower(body), lower(?2))) LIMIT 10
+            """).flag(c.logged_in()).text(query).all()?
+        rows.map { p => cms.Hit { title: p.title.clone(), url: "/pages/${p.slug}", kind: "Page", excerpt: kit.excerpt(p.body) } }
+    }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("Pages", "Páginas"), ("Page", "Página"), ("New page", "Nova página"),
+        ("Fixed pages, such as “About us”, with a menu and earlier versions.", "Páginas fixas, como “Quem somos”, com menu e versões anteriores."),
+        ("Create and edit pages", "Criar e editar páginas"), ("Show in the menu", "Mostrar no menu"), ("Position in the menu", "Posição no menu"),
+        ("No pages yet. “About us” is a good first one.", "Nenhuma página ainda. “Quem somos” é um bom começo."),
+        ("Delete this page and its earlier versions?", "Excluir esta página e suas versões anteriores?"),
+        ("This is an earlier version. Save to bring it back.", "Esta é uma versão anterior. Salve para restaurá-la."),
+        ("Earlier versions", "Versões anteriores"),
+    ]
+}

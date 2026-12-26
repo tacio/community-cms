@@ -1,0 +1,134 @@
+/// The database. Values always travel apart from the SQL text, so they can never change its meaning:
+///
+///     let rows: Vec<Item> = db.sql("SELECT * FROM items WHERE id = ?").int(7).all()?
+namespace db
+
+pub struct Sql {
+    priv text: str
+    /// JSON values, each after a comma.
+    priv args: str
+}
+
+pub fn sql(text: str) -> Sql { Sql { text: text.clone(), args: "" } }
+
+pub fn Sql.int(move q: Sql, x: i64) -> Sql {
+    q.args.push(",$x")
+    q
+}
+pub fn Sql.flag(move q: Sql, x: bool) -> Sql {
+    q.args.push(if x { ",1" } else { ",0" })
+    q
+}
+pub fn Sql.text(move q: Sql, x: str) -> Sql {
+    q.args.push(",")
+    q.args.push(std.json.encode(x))
+    q
+}
+pub fn Sql.null(move q: Sql) -> Sql {
+    q.args.push(",null")
+    q
+}
+pub fn Sql.opt_int(move q: Sql, x: Option<i64>) -> Sql {
+    if x is .Some(n) { q.int(n) } else { q.null() }
+}
+pub fn Sql.opt_text(move q: Sql, x: Option<str>) -> Sql {
+    if x is .Some(s) { q.text(s) } else { q.null() }
+}
+
+/// The answers to a batch, in order.
+pub struct Answers { priv raw: Vec<u8> }
+
+/// Runs statements in one trip, as one transaction.
+pub fn batch(list: Vec<Sql>) -> Answers needs { cms.Host } fails { cms.Stop } { Answers { raw: send(list, false)? } }
+
+/// Runs statements after the page is sent. Nobody hears about a failure except the log.
+pub fn later(list: Vec<Sql>) needs { cms.Host } fails { cms.Stop } { let _ = send(list, true)? }
+
+priv fn send(list: Vec<Sql>, later: bool) -> Vec<u8> needs { cms.Host } fails { cms.Stop } {
+    let request = "{\"op\":\"db\",\"later\":$later,\"list\":["
+    for i in 0..list.len() {
+        if i > 0 { request.push(",") }
+        let args: view str = if list[i].args.is_empty() { "" } else { list[i].args[1..] }
+        request.push("{\"sql\":${std.json.encode(list[i].text)},\"args\":[$args]}")
+    }
+    request.push("]}")
+    let raw = cms.call(request)
+    let problem = std.json.Cursor.new(raw).opt_str("error") ?? .Some("The database sent an unreadable answer")
+    if problem is .Some(text) { fail .Broken("Database: $text") }
+    raw
+}
+
+pub fn Answers.rows<T: std.Json>(a: Answers, i: u64) -> Vec<T> fails { cms.Stop } {
+    try {
+        std.json.Cursor.new(a.raw).field("ok")?.index(i)?.field("rows")?.decode<Vec<T>>()?
+    } catch {
+        e => fail .Broken("Database row: ${e.format()}")
+    }
+}
+
+pub fn Answers.first<T: std.Json>(a: Answers, i: u64) -> Option<T> fails { cms.Stop } {
+    let rows: Vec<T> = a.rows(i)?
+    for row in move rows { return .Some(row) }
+    .None
+}
+
+/// How many rows a statement wrote.
+pub fn Answers.changes(a: Answers, i: u64) -> i64 {
+    try {
+        std.json.Cursor.new(a.raw).field("ok")?.index(i)?.field("changes")?.as_i64()?
+    } catch {
+        std.json.Bad { .. } => 0
+    }
+}
+
+pub fn Sql.all<T: std.Json>(move q: Sql) -> Vec<T> needs { cms.Host } fails { cms.Stop } { batch([q])?.rows(0)? }
+pub fn Sql.first<T: std.Json>(move q: Sql) -> Option<T> needs { cms.Host } fails { cms.Stop } { batch([q])?.first(0)? }
+
+/// Runs a statement and answers how many rows it wrote.
+pub fn Sql.run(move q: Sql) -> i64 needs { cms.Host } fails { cms.Stop } { batch([q])?.changes(0) }
+
+/// The first row, or the "not found" page.
+pub fn Sql.found<T: std.Json>(move q: Sql) -> T needs { cms.Host } fails { cms.Stop } {
+    let row: Option<T> = q.first()?
+    let .Some(x) = row else { fail .NotFound }
+    x
+}
+
+/// Shapes for the many queries that ask for one thing.
+@derive(std.Json)
+pub struct Id { pub id: i64 }
+@derive(std.Json)
+pub struct Count { pub n: i64 }
+@derive(std.Json)
+pub struct Name { pub name: str }
+
+/// A column of ids, named `id`.
+pub fn Sql.ids(move q: Sql) -> Vec<i64> needs { cms.Host } fails { cms.Stop } {
+    let rows: Vec<Id> = q.all()?
+    rows.map { r => r.id }
+}
+/// A column of texts, named `name`.
+pub fn Sql.names(move q: Sql) -> Vec<str> needs { cms.Host } fails { cms.Stop } {
+    let rows: Vec<Name> = q.all()?
+    rows.map { r => r.name.clone() }
+}
+/// One number, named `n`.
+pub fn Sql.count(move q: Sql) -> i64 needs { cms.Host } fails { cms.Stop } {
+    let row: Option<Count> = q.first()?
+    if row is .Some(r) { r.n } else { 0 }
+}
+
+/// Finds a free address in `table`, which must be a literal, never something typed by a person.
+pub fn unique_slug(table: str, title: str) -> str needs { cms.Host } fails { cms.Stop } {
+    let base = kit.slugify(title)
+    let taken = sql("SELECT slug AS name FROM $table WHERE slug = ? OR substr(slug, 1, ?) = ?")
+        .text(base).int(base.len().to_i64() + 1).text("$base-").names()?
+    taken.push("new") // The address of the form.
+    let slug = base.clone()
+    let n: u64 = 2
+    while kit.has(taken, slug) {
+        slug = "$base-$n"
+        n += 1
+    }
+    slug
+}

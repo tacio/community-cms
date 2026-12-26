@@ -1,0 +1,29 @@
+/// Nobody can hand out, or act on someone who has, more power than they hold.
+/// Without this, "manage accounts" would be enough to reset an administrator's
+/// password and become one.
+namespace cms
+
+pub fn Ctx.covers(c: Ctx, permissions: Vec<str>) -> bool {
+    for p in permissions { if !c.can(p) { return false } }
+    true
+}
+
+pub fn role_permissions(role: str) -> Vec<str> needs { Host } fails { Stop } {
+    db.sql("SELECT permission AS name FROM role_permissions WHERE role_id = ?").text(role).names()?
+}
+
+pub fn Ctx.must_outrank(c: Ctx, user: i64) needs { Host } fails { Stop } {
+    let theirs = db.sql("SELECT DISTINCT permission AS name FROM role_permissions WHERE role_id IN (SELECT role_id FROM user_roles WHERE user_id = ?)")
+        .int(user).names()?
+    if !c.covers(theirs) { fail .Denied }
+}
+
+/// Stops when `user` is the last active administrator.
+pub fn must_keep_an_admin(user: i64) needs { Host } fails { Stop } {
+    let ok = db.sql("""
+        SELECT EXISTS (SELECT 1 FROM user_roles ur JOIN users a ON a.id = ur.user_id
+                       WHERE ur.role_id = 'admin' AND a.status = 'active' AND a.id != ?1)
+          OR NOT EXISTS (SELECT 1 FROM user_roles WHERE user_id = ?1 AND role_id = 'admin') AS n
+        """).int(user).count()?
+    if ok == 0 { fail .User("The site needs at least one administrator.") }
+}

@@ -1,0 +1,257 @@
+/// Quick votes for members.
+namespace polls
+
+@derive(std.Json)
+priv struct Poll {
+    id: i64
+    question: str
+    details: str
+    multiple: i64
+    /// When the totals are shown: "always", "voted" or "closed".
+    results: str
+    members_only: i64
+    closes_at: Option<i64>
+    created_at: i64
+    voters: i64 = 0
+}
+@derive(std.Json)
+priv struct Choice { id: i64, label: str, votes: i64, mine: i64 }
+
+priv const SELECT: str = "SELECT p.*, (SELECT COUNT(DISTINCT user_id) FROM poll_votes v WHERE v.poll_id = p.id) AS voters FROM polls p"
+
+priv fn is_open(c: cms.Ctx, p: Poll) -> bool { if p.closes_at is .Some(at) { at > c.now } else { true } }
+
+priv fn load(c: cms.Ctx) -> Poll needs { cms.Host } fails { cms.Stop } {
+    let p: Poll = db.sql("$SELECT WHERE p.id = ?").int(c.id()).found()?
+    if p.members_only == 1 && !c.logged_in() { fail .Denied }
+    p
+}
+
+priv fn choices(c: cms.Ctx, p: Poll) -> Vec<Choice> needs { cms.Host } fails { cms.Stop } {
+    db.sql("""
+        SELECT o.id, o.label, COUNT(v.user_id) AS votes, COALESCE(MAX(v.user_id = ?), 0) AS mine FROM poll_options o LEFT JOIN poll_votes v ON v.option_id = o.id
+        WHERE o.poll_id = ? GROUP BY o.id ORDER BY o.id
+        """).int(c.user_id()).int(p.id).all()?
+}
+
+priv fn voters_text(c: cms.Ctx, p: Poll) -> str { c.tn("{n} person voted", "{n} people voted", p.voters) }
+
+/// The totals, the voting form, or both.
+priv fn ballot(c: cms.Ctx, p: Poll, list: Vec<Choice>) -> html.Html needs { cms.Host } {
+    let voted = list.any({ o => o.mine == 1 })
+    let open = is_open(c, p)
+    let show = !open || p.results == "always" || (p.results == "voted" && voted)
+
+    let totals = if !show { ui.none() } else {
+        let lines = list.map { o =>
+            let share = if p.voters == 0 { 0 } else { (o.votes * 200 + p.voters) / (p.voters * 2) }
+            markup"""
+            <li><span>${o.label}${if o.mine == 1 { " ✓" } else { "" }}</span><span class="meta">$share% · ${c.tn("{n} vote", "{n} votes", o.votes)}</span><meter min="0" max="100" value="$share" aria-label="${o.label}"></meter></li>
+            """
+        }
+        markup"<ul class='results'>$lines</ul>"
+    }
+    let vote = if !open { ui.none() } else if !c.logged_in() { markup"<p><a href='/login?next=/polls/${p.id}'>${c.t("Log in to vote")}</a></p>" }
+        else if !c.can("polls.vote") { ui.none() } else {
+            let several = p.multiple == 1
+            let boxes = list.map { o =>
+                markup"""
+                <label class="check"><input type="${if several { "checkbox" } else { "radio" }}" name="option" value="${o.id}" ${html.flag("checked", o.mine == 1)} ${html.flag("required", !several)}><span>${o.label}</span></label>
+                """
+            }
+            markup"""
+            <form method="post" action="/polls/${p.id}" class="stack">
+            <fieldset><legend>${if several { c.t("Choose one or more") } else { c.t("Choose one") }}</legend>$boxes</fieldset>
+            <button>${if voted { c.t("Change vote") } else { c.t("Vote") }}</button>
+            </form>
+            """
+        }
+    let notes = voters_text(c, p)
+    if p.closes_at is .Some(at) { notes.push(" · ${if open { c.tv("open until {date}", [("date", c.date_time(at))]) } else { c.t("closed") }}") }
+    if !show { notes.push(" · ${if p.results == "voted" { c.t("results appear after you vote") } else { c.t("results appear when it closes") }}") }
+    markup"$totals$vote<p class='meta'>$notes</p>"
+}
+
+/// The options typed in the form: one per line, without repeats.
+priv fn read_options(f: cms.Form) -> Vec<str> fails { cms.Stop } {
+    let out: Vec<str> = []
+    for line in f.text("options", required: true, max: 4000)?.split("\n") {
+        let label = kit.clip(line.trim(), 200)
+        if !label.is_empty() && !kit.has(out, label) { out.push(label) }
+    }
+    if out.len() < 2 || out.len() > 20 { fail .User("Write between 2 and 20 different options.") }
+    out
+}
+
+priv fn create(c: cms.Ctx) -> i64 needs { cms.Host } fails { cms.Stop } {
+    let f = c.form()
+    let question = f.text("question", required: true)?
+    let options = read_options(f)?
+    let made: db.Id = db.sql("INSERT INTO polls (question, details, multiple, results, members_only, closes_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id")
+        .text(question).text(f.text("details", max: 2000)?).flag(f.on("multiple")).text(f.one_of("results", ["voted", "always", "closed"]))
+        .flag(f.on("members_only")).opt_int(f.moment(c, "closes_at")?).int(c.now).found()?
+    let _ = db.batch(options.map { o => db.sql("INSERT INTO poll_options (poll_id, label) VALUES (?, ?)").int(made.id).text(o) })?
+    c.audit("poll.create", question)?
+    if f.on("notify") {
+        c.notify(cms.everyone()?, cms.Notice { text: "New poll: {question}", vars: [("question", question)], url: "/polls/${made.id}", email: true })?
+    }
+    made.id
+}
+
+pub layer Polls: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "polls"
+            name: "Polls"
+            description: "Quick votes for members. Organizers see totals, never who voted for what."
+            permissions: [
+                cms.Permission { key: "polls.manage", label: "Create polls", roles: ["editor"] },
+                cms.Permission { key: "polls.vote", label: "Vote in polls", roles: ["member"] },
+            ]
+            nav: [cms.NavItem { href: "/polls", label: "Polls" }]
+            home_aside: true
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE polls (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT NOT NULL, details TEXT NOT NULL, multiple INTEGER NOT NULL,
+                  results TEXT NOT NULL, members_only INTEGER NOT NULL, closes_at INTEGER, created_at INTEGER NOT NULL
+                )
+                """,
+                "CREATE TABLE poll_options (id INTEGER PRIMARY KEY AUTOINCREMENT, poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE, label TEXT NOT NULL)",
+                "CREATE INDEX poll_options_poll ON poll_options(poll_id)",
+                """
+                CREATE TABLE poll_votes (
+                  poll_id INTEGER NOT NULL REFERENCES polls(id) ON DELETE CASCADE, user_id INTEGER NOT NULL, option_id INTEGER NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE,
+                  PRIMARY KEY (poll_id, user_id, option_id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX poll_votes_option ON poll_votes(option_id)",
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        let manager = c.can("polls.manage")
+        if c.on("GET", "/") {
+            let rows: Vec<Poll> = cms.paged_sql(db.sql("$SELECT WHERE p.members_only <= ? ORDER BY p.id DESC LIMIT ? OFFSET ?").flag(c.logged_in()), c.page_number()).all()?
+            let more = ui.has_more(mut rows)
+            let title = c.t("Polls")
+            let list = rows.map { p =>
+                let state = if is_open(c, p) { ui.badge(c.t("Open"), "good") } else { ui.badge(c.t("Closed")) }
+                markup"<li><div><a href='/polls/${p.id}'>${p.question}</a><br><span class='meta'>${ui.date(c, p.created_at)} · ${voters_text(c, p)}</span></div>$state</li>"
+            }
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title, actions: ui.when(manager, ui.link_button("/polls/new", c.t("New poll"))))}
+                ${ui.when(rows.len() == 0, ui.empty(c.t("No polls yet.")))}
+                <ul class="list">$list</ul>
+                ${ui.pager(c, more)}
+                </div>
+                """)?
+        }
+        if c.on("GET", "/new") {
+            c.must("polls.manage")?
+            let title = c.t("New poll")
+            let results: Vec<(str, str)> = [("voted", c.t("After voting")), ("always", c.t("Always")), ("closed", c.t("When it closes"))]
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title)}
+                <form method="post" class="stack">
+                ${ui.field(c.t("Question"), "question", required: true)}
+                ${ui.text_area(c.t("Details"), "details", rows: 2, help: c.t("Optional"))}
+                ${ui.text_area(c.t("Options, one per line"), "options", rows: 5, required: true)}
+                ${ui.check(c.t("People can choose more than one"), "multiple", false)}
+                ${ui.select(c.t("Show results"), "results", "voted", results)}
+                ${ui.field(c.t("Closes"), "closes_at", kind: "datetime-local", help: c.t("Empty means you close it by hand."))}
+                ${ui.audience(c, 1)}
+                ${ui.check(c.t("Notify all members"), "notify", false)}
+                <button>${c.t("Create poll")}</button>
+                </form>
+                </div>
+                """)?
+        }
+        if c.on("POST", "/new") {
+            c.must("polls.manage")?
+            return c.go("/polls/${create(c)?}")
+        }
+
+        if c.on("GET", "/{id}") {
+            let p = load(c)?
+            let list = choices(c, p)?
+            let close = ui.when(is_open(c, p), ui.action("/polls/${p.id}/close", c.t("Close now"), confirm: c.t("Close this poll? Nobody can vote after that.")))
+            let delete = ui.action("/polls/${p.id}/delete", c.t("Delete"), kind: "danger", confirm: c.t("Delete this poll and its votes?"))
+            return ui.page(mut c, p.question, markup"""
+                <div class="narrow">
+                <p class="crumbs"><a href="/polls">${c.t("Polls")}</a></p>
+                ${ui.heading(p.question, sub: ui.text(p.details), actions: ui.when(manager, markup"$close$delete"))}
+                ${ballot(c, p, list)}
+                </div>
+                """)?
+        }
+        if c.on("POST", "/{id}") {
+            let user = c.must_login()?
+            c.must("polls.vote")?
+            let p = load(c)?
+            if !is_open(c, p) { fail .User("This poll is closed.") }
+            let sent = c.form().all("option")
+            let chosen = choices(c, p)?.filter { o => kit.has(sent, "${o.id}") }
+            if chosen.len() == 0 || (p.multiple == 0 && chosen.len() > 1) { fail .User("Choose an answer.") }
+            let work: Vec<db.Sql> = [db.sql("DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?").int(p.id).int(user)]
+            for o in chosen { work.push(db.sql("INSERT INTO poll_votes (poll_id, user_id, option_id) VALUES (?, ?, ?)").int(p.id).int(user).int(o.id)) }
+            let _ = db.batch(work)?
+            c.flash(c.t("Your vote is in."))
+            return c.go("/polls/${p.id}")
+        }
+        if c.on("POST", "/{id}/close") {
+            c.must("polls.manage")?
+            let p = load(c)?
+            let _ = db.sql("UPDATE polls SET closes_at = ? WHERE id = ?").int(c.now).int(p.id).run()?
+            c.audit("poll.close", p.question)?
+            return c.go("/polls/${p.id}")
+        }
+        if c.on("POST", "/{id}/delete") {
+            c.must("polls.manage")?
+            let p = load(c)?
+            let _ = db.sql("DELETE FROM polls WHERE id = ?").int(p.id).run()?
+            c.audit("poll.delete", p.question)?
+            return c.go("/polls")
+        }
+        fail .NotFound
+    }
+
+    /// The newest open poll.
+    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
+        let newest: Option<Poll> = db.sql("$SELECT WHERE p.members_only <= ? AND (p.closes_at IS NULL OR p.closes_at > ?) ORDER BY p.id DESC LIMIT 1")
+            .flag(c.logged_in()).int(c.now).first()?
+        let .Some(p) = newest else { return .None }
+        let list = choices(c, p)?
+        .Some(markup"<section class='block panel'><h2><a href='/polls/${p.id}'>${p.question}</a></h2>${ballot(c, p, list)}</section>")
+    }
+
+    fn user_deleted(c: cms.Ctx, user: i64) fails { cms.Stop } { let _ = db.sql("DELETE FROM poll_votes WHERE user_id = ?").int(user).run()? }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("Polls", "Enquetes"),
+        ("Quick votes for members. Organizers see totals, never who voted for what.", "Votações rápidas para membros. A organização vê os totais, nunca quem votou em quê."),
+        ("Create polls", "Criar enquetes"), ("Vote in polls", "Votar em enquetes"), ("{n} vote", "{n} voto"), ("{n} votes", "{n} votos"),
+        ("Choose one or more", "Escolha uma ou mais"), ("Choose one", "Escolha uma"), ("Change vote", "Mudar voto"), ("Vote", "Votar"),
+        ("Log in to vote", "Entre para votar"), ("{n} person voted", "{n} pessoa votou"), ("{n} people voted", "{n} pessoas votaram"),
+        ("open until {date}", "aberta até {date}"), ("closed", "encerrada"),
+        ("results appear after you vote", "o resultado aparece depois do seu voto"),
+        ("results appear when it closes", "o resultado aparece no encerramento"), ("New poll", "Nova enquete"),
+        ("No polls yet.", "Nenhuma enquete ainda."), ("Open", "Aberta"), ("Question", "Pergunta"), ("Details", "Detalhes"),
+        ("Options, one per line", "Opções, uma por linha"), ("People can choose more than one", "É possível escolher mais de uma"),
+        ("Show results", "Mostrar resultado"), ("After voting", "Depois de votar"), ("Always", "Sempre"), ("When it closes", "No encerramento"),
+        ("Closes", "Encerra em"), ("Empty means you close it by hand.", "Vazio significa que você encerra manualmente."),
+        ("Create poll", "Criar enquete"), ("Write between 2 and 20 different options.", "Escreva de 2 a 20 opções diferentes."),
+        ("New poll: {question}", "Nova enquete: {question}"), ("Close now", "Encerrar agora"),
+        ("Close this poll? Nobody can vote after that.", "Encerrar esta enquete? Ninguém poderá votar depois disso."),
+        ("Delete this poll and its votes?", "Excluir esta enquete e os votos?"), ("This poll is closed.", "Esta enquete está encerrada."),
+        ("Your vote is in.", "Voto registrado."),
+    ]
+}

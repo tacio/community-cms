@@ -1,0 +1,17 @@
+namespace markup
+
+test "a good template is left alone" {
+    let name = "<b>"
+    assert markup"<p>$name</p>".into_str() == "<p>&lt;b&gt;</p>"
+    assert broken(markup"<p>$name</p>".into_str()) is .None
+}
+
+test "a broken template leaves a mark, even inside another one" {
+    let bad = markup"<noscript><p>text</p></noscript>"
+    assert broken(markup"<div>$bad</div>".into_str()) is .Some(_)
+}
+
+test "people cannot forge the mark" {
+    let text = "<broken-template>"
+    assert broken(markup"<p>$text</p>".into_str()) is .None
+}

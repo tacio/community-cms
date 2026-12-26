@@ -1,0 +1,57 @@
+/// What the site asks of the platform. `worker/index.js` is the other side of this file.
+namespace cms
+
+pub extern service Host {
+    /// Work that takes time: the database, email, stored files. Answers the length of the reply.
+    fn call(request: [u8]) -> u32 = "cms_call";
+    /// Work that is ready at once: random numbers, digests, dates in a time zone.
+    fn quick(request: [u8]) -> u32 = "cms_quick";
+    /// Copies the last reply.
+    fn read(mut out: [u8]) = "cms_read";
+    fn respond(head: [u8], body: [u8]) = "cms_respond";
+}
+
+/// Why a request ends early.
+pub enum Stop {
+    NotFound
+    /// Shows the login page to visitors and a "no access" page to members.
+    Denied
+    /// A mistake the visitor can fix. The message is shown to them, translated.
+    User(str)
+    /// Something is wrong with the site itself. The message goes to the log only.
+    Broken(str)
+}
+
+priv fn reply_of(length: u32) -> Vec<u8> needs { Host } {
+    let out = Vec.zeroed_u8(length.to_u64())
+    Host.read(mut out)
+    out
+}
+
+pub fn call(request: str) -> Vec<u8> needs { Host } { reply_of(Host.call(request)) }
+
+priv fn quick(request: str) -> str needs { Host } {
+    let reply = reply_of(Host.quick(request))
+    std.text.from_utf8_lossy(reply)
+}
+
+pub fn log(text: str) needs { Host } {
+    let _ = quick("{\"op\":\"log\",\"text\":${std.json.encode(text)}}")
+}
+
+/// Unguessable text of `bytes * 2` hexadecimal digits.
+pub fn random_token(bytes: u64 = 32) -> str needs { Host } { quick("{\"op\":\"random\",\"bytes\":$bytes}") }
+
+pub fn sha256(text: str) -> str needs { Host } { quick("{\"op\":\"sha256\",\"text\":${std.json.encode(text)}}") }
+
+/// `style` is one of the names in `worker/index.js`.
+pub fn format_date(style: str, locale: str, tz: str, ms: i64) -> str needs { Host } {
+    quick("{\"op\":\"date\",\"style\":\"$style\",\"locale\":${std.json.encode(locale)},\"tz\":${std.json.encode(tz)},\"ms\":$ms}")
+}
+
+pub fn is_time_zone(tz: str) -> bool needs { Host } { !tz.is_empty() && format_date("local", "en", tz, 0) != "" }
+
+/// Sends a request to another server without waiting for the answer.
+pub fn post_later(url: str, auth: str, body: str) needs { Host } {
+    let _ = call("{\"op\":\"post\",\"url\":${std.json.encode(url)},\"auth\":${std.json.encode(auth)},\"body\":${std.json.encode(body)}}")
+}

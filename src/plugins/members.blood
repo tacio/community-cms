@@ -1,0 +1,118 @@
+/// A directory of members who choose to appear in it.
+namespace members
+
+@derive(std.Json)
+priv struct Profile {
+    user_id: i64 = 0
+    visible: i64 = 0
+    headline: str = ""
+    bio: str = ""
+    contact: str = ""
+    link: str = ""
+    name: str = ""
+}
+
+pub layer Members: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "members"
+            name: "Members"
+            description: "A directory of members who choose to appear in it."
+            permissions: [cms.Permission { key: "members.view", label: "See the member directory", roles: ["member"] }]
+            nav: [cms.NavItem { href: "/members", label: "Members", permission: "members.view" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE member_profiles (
+                  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, visible INTEGER NOT NULL,
+                  headline TEXT NOT NULL, bio TEXT NOT NULL, contact TEXT NOT NULL, link TEXT NOT NULL
+                )
+                """,
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if c.on("GET", "/") {
+            c.must("members.view")?
+            let search = kit.clip(c.query("q"), 80)
+            let q = db.sql("""
+                SELECT m.*, u.name FROM member_profiles m JOIN users u ON u.id = m.user_id WHERE m.visible = 1 AND u.status = 'active'
+                AND (?1 = '' OR instr(lower(u.name), lower(?1)) OR instr(lower(m.headline), lower(?1))) ORDER BY u.name COLLATE NOCASE LIMIT ?2 OFFSET ?3
+                """).text(search)
+            let rows: Vec<Profile> = cms.paged_sql(q, c.page_number()).all()?
+            let more = ui.has_more(mut rows)
+            let title = c.t("Members")
+            let nobody = if search.is_empty() { c.t("Nobody is listed yet. Members appear here when they turn it on in their profile.") } else { c.t("Nobody matches.") }
+            let list = rows.map { m => markup"<li><div><a href='/members/${m.user_id}'>${m.name}</a><br><span class='meta'>${m.headline}</span></div></li>" }
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title, actions: ui.when(c.logged_in(), ui.link_button("/members/me", c.t("My profile"), true)))}
+                <form class="filters" method="get"><input type="search" name="q" value="$search" aria-label="${c.t("Search")}"><button class="secondary">${c.t("Search")}</button></form>
+                ${ui.when(rows.len() == 0, ui.empty(nobody))}
+                <ul class="list">$list</ul>
+                ${ui.pager(c, more, "q=${kit.url_part(search)}&")}
+                </div>
+                """)?
+        }
+        if c.on("GET", "/me") {
+            let user = c.must_login()?
+            let saved: Option<Profile> = db.sql("SELECT m.*, u.name FROM users u LEFT JOIN member_profiles m ON m.user_id = u.id WHERE u.id = ? AND m.user_id IS NOT NULL")
+                .int(user).first()?
+            let p = saved ?? Profile {}
+            let title = c.t("My profile")
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title)}
+                <form method="post" class="stack">
+                ${ui.check(c.t("Show me in the member directory"), "visible", p.visible == 1, help: c.t("Only people who can see the directory see your profile."))}
+                ${ui.field(c.t("What you do, in one line"), "headline", value: p.headline.clone(), max: 120)}
+                ${ui.text_area(c.t("About you"), "bio", value: p.bio.clone())}
+                ${ui.field(c.t("How to reach you"), "contact", value: p.contact.clone(), help: c.t("Optional. Phone or email you want to share."))}
+                ${ui.field(c.t("Website"), "link", kind: "url", value: p.link.clone(), placeholder: "https://")}
+                <button>${c.t("Save")}</button>
+                </form>
+                </div>
+                """)?
+        }
+        if c.on("POST", "/me") {
+            let user = c.must_login()?
+            let f = c.form()
+            let _ = db.sql("INSERT OR REPLACE INTO member_profiles VALUES (?, ?, ?, ?, ?, ?)")
+                .int(user).flag(f.on("visible")).text(f.text("headline", max: 120)?).text(f.text("bio", max: 2000)?).text(f.text("contact")?).text(f.web_address("link")?).run()?
+            c.flash(c.t("Saved."))
+            return c.go("/members/me")
+        }
+        if c.on("GET", "/{id}") {
+            c.must("members.view")?
+            let m: Profile = db.sql("SELECT m.*, u.name FROM member_profiles m JOIN users u ON u.id = m.user_id WHERE m.user_id = ? AND m.visible = 1 AND u.status = 'active'")
+                .int(c.id()).found()?
+            return ui.page(mut c, m.name, markup"""
+                <div class="narrow">
+                <p class="crumbs"><a href="/members">${c.t("Members")}</a></p>
+                ${ui.heading(m.name, sub: ui.text(m.headline))}
+                ${ui.when(!m.bio.is_empty(), ui.prose(m.bio))}
+                ${ui.when(!m.contact.is_empty(), markup"<p>${m.contact}</p>")}
+                ${ui.when(!m.link.is_empty(), markup"<p><a href='${m.link}' rel='noopener nofollow'>${m.link}</a></p>")}
+                </div>
+                """)?
+        }
+        fail .NotFound
+    }
+
+    fn user_deleted(c: cms.Ctx, user: i64) fails { cms.Stop } { let _ = db.sql("DELETE FROM member_profiles WHERE user_id = ?").int(user).run()? }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("A directory of members who choose to appear in it.", "Uma lista dos membros que escolhem aparecer nela."),
+        ("See the member directory", "Ver a lista de membros"), ("My profile", "Meu perfil"),
+        ("Nobody is listed yet. Members appear here when they turn it on in their profile.", "Ninguém na lista ainda. Os membros aparecem aqui quando ativam essa opção no perfil."),
+        ("Show me in the member directory", "Mostrar-me na lista de membros"),
+        ("Only people who can see the directory see your profile.", "Só quem pode ver a lista vê o seu perfil."),
+        ("What you do, in one line", "O que você faz, em uma linha"), ("About you", "Sobre você"), ("How to reach you", "Como falar com você"),
+        ("Optional. Phone or email you want to share.", "Opcional. Telefone ou email que você queira compartilhar."), ("Website", "Site"),
+    ]
+}

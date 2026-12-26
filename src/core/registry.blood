@@ -1,0 +1,73 @@
+/// What the core itself declares: languages, permissions and settings.
+namespace cms
+
+pub fn locales() -> Vec<(str, str)> { [("en", "English"), ("pt-BR", "Português (Brasil)")] }
+
+pub fn core_permissions() -> Vec<Permission> {
+    [
+        Permission { key: "users.view", label: "See the list of accounts", roles: ["moderator"] },
+        Permission { key: "users.approve", label: "Approve new accounts", roles: ["moderator"] },
+        Permission { key: "users.manage", label: "Invite, edit, suspend and remove accounts" },
+        Permission { key: "roles.assign", label: "Give roles to people" },
+        Permission { key: "roles.manage", label: "Create roles and choose what they can do" },
+        Permission { key: "settings.manage", label: "Change site settings and plugins" },
+        Permission { key: "files.upload", label: "Upload images and files", roles: ["editor", "moderator"] },
+        Permission { key: "files.manage", label: "See and delete all uploads", roles: ["editor"] },
+        Permission { key: "audit.view", label: "See the activity log" },
+    ]
+}
+
+pub fn core_settings() -> Vec<Setting> {
+    [
+        Setting { key: "site.name", label: "Site name", default: "Community", required: true },
+        Setting { key: "site.tagline", label: "Tagline" },
+        Setting { key: "site.intro", label: "Welcome text on the home page", kind: .Markdown },
+        Setting { key: "site.footer", label: "Footer text" },
+        Setting { key: "site.color", label: "Main color", kind: .Color, default: "#1f5fae" },
+        Setting { key: "site.logo", label: "Logo", kind: .Image },
+        Setting { key: "site.locale", label: "Language", kind: .Select, default: "en", options: locales() },
+        Setting { key: "site.tz", label: "Time zone", help: "For example America/Sao_Paulo", default: "UTC", required: true },
+        Setting { key: "site.url", label: "Site address", help: "Used in links sent by email", required: true },
+        Setting {
+            key: "site.registration", label: "Who can create an account", kind: .Select, default: "approval",
+            options: [("approval", "Anyone, after approval"), ("open", "Anyone, right away"), ("closed", "Only people with an invitation")],
+        },
+        Setting { key: "site.private", label: "Only members can see the site", kind: .Bool, default: "0" },
+    ]
+}
+
+/// Every permission: the core's, then each plugin's.
+pub fn Ctx.all_permissions(c: Ctx) -> Vec<Permission> {
+    let list = core_permissions()
+    for info in c.infos { for p in info.permissions { list.push(p.clone()) } }
+    list
+}
+
+priv fn migrations(c: Ctx) -> Vec<Migration> {
+    let list = core_migrations()
+    for info in c.infos {
+        for m in info.migrations { list.push(Migration { id: "${info.id}-${m.id}", sql: m.sql.clone() }) }
+    }
+    list
+}
+
+/// Changes whenever the code brings a new migration or permission.
+priv fn schema_version(c: Ctx) -> str {
+    let out = ""
+    for m in core_migrations() {
+        out.push(m.id)
+        out.push(",")
+    }
+    for info in c.infos { for m in info.migrations { out.push("${info.id}-${m.id},") } }
+    for p in core_permissions() {
+        out.push(p.key)
+        out.push(",")
+    }
+    for info in c.infos {
+        for p in info.permissions {
+            out.push(p.key)
+            out.push(",")
+        }
+    }
+    out
+}

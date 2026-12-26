@@ -1,17 +1,17 @@
 // Runs the real site in the same engine Cloudflare uses, with an empty database.
-import { build } from "esbuild";
+import { readFile } from "node:fs/promises";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const ORIGIN = "https://site.test";
-const bundle = build({
-  entryPoints: ["src/index.ts"], bundle: true, write: false, format: "esm", platform: "neutral", mainFields: ["module", "main"],
-  conditions: ["workerd", "worker", "browser"], external: ["node:*", "cloudflare:*"], jsx: "automatic", jsxImportSource: "hono/jsx",
-});
+const read = (path) => readFile(new URL(`../${path}`, import.meta.url));
+const modules = Promise.all([read("worker/index.js"), read("build/cms.wasm")]).then(([script, wasm]) => [
+  { type: "ESModule", path: "worker/index.js", contents: script.toString() },
+  { type: "CompiledWasm", path: "build/cms.wasm", contents: wasm },
+]);
 
 export async function startSite(bindings = {}, outboundService = undefined) {
-  const script = (await bundle).outputFiles[0].text;
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modules: true, script, compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
+    modulesRoot: ".", modules: await modules, compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
     d1Databases: ["DB"], bindings: { SETUP_CODE: "code", ...bindings }, ...(outboundService && { outboundService }),
   }));
   const db = await mf.getD1Database("DB");

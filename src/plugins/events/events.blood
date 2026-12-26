@@ -1,0 +1,507 @@
+/// Calendar, attendance confirmation with seats and waitlist, check-in and reminders.
+namespace events
+
+@derive(std.Json)
+priv struct Guest { name: Option<str>, party: i64 }
+
+/// Status, label, tone.
+priv const ANSWERS: [(str, str, str); 4] = [("going", "Going", "good"), ("maybe", "Maybe", ""), ("declined", "Not going", ""), ("waitlist", "On the waitlist", "warn")]
+/// ?1 is the current time, ?2 is 1 for members.
+priv const VISIBLE: str = "e.status != 'draft' AND e.members_only <= ?2"
+priv const UPCOMING: str = "e.status != 'draft' AND e.members_only <= ?2 AND COALESCE(e.ends_at, e.starts_at + 10800000) >= ?1"
+
+priv fn answer_label(status: str) -> str {
+    for (key, label, _) in ANSWERS { if key == status { return label.clone() } }
+    status.clone()
+}
+priv fn answer_badge(c: cms.Ctx, status: str) -> html.Html {
+    for (key, label, tone) in ANSWERS { if key == status { return ui.badge(c.t(label), tone) } }
+    ui.none()
+}
+priv fn confirmation(c: cms.Ctx, status: str) -> str {
+    c.t(match status {
+        "going" => "You are confirmed. See you there!",
+        "maybe" => "Noted as maybe. Come back to confirm when you know.",
+        "waitlist" => "The event is full, so you are on the waitlist. You get a seat automatically if one opens.",
+        _ => "Thanks for letting us know.",
+    })
+}
+
+// ---------- Showing ----------
+
+priv fn date_block(c: cms.Ctx, at: i64) -> html.Html needs { cms.Host } {
+    markup"<div class='date-block' aria-hidden='true'><span>${c.month(at)}</span><strong>${c.day(at)}</strong></div>"
+}
+
+/// When it happens, in one line.
+priv fn span(c: cms.Ctx, e: Event) -> str needs { cms.Host } {
+    let start = "${c.long_date(e.starts_at)}, ${c.time(e.starts_at)}"
+    let .Some(end) = e.ends_at else { return start }
+    if c.date(e.starts_at) == c.date(end) { "$start – ${c.time(end)}" } else { "${c.date_time(e.starts_at)} – ${c.date_time(end)}" }
+}
+
+priv fn state_badge(c: cms.Ctx, e: Event) -> html.Html {
+    if e.status == "draft" { ui.badge(c.t("Draft"), "warn") } else if e.status == "cancelled" { ui.badge(c.t("Cancelled"), "bad") } else { ui.none() }
+}
+
+priv fn event_row(c: cms.Ctx, e: Event) -> html.Html needs { cms.Host } {
+    let mine = if e.mine is .Some(status) { answer_badge(c, status) } else { ui.none() }
+    let full = if e.capacity is .Some(n) { e.is_open(c.now) && e.seats_taken >= n } else { false }
+    markup"""
+    <li class="event">${date_block(c, e.starts_at)}<div>
+    <h3><a href="/events/${e.id}">${e.title}</a></h3>
+    <p class="meta">${ui.date_time(c, e.starts_at)}${if e.location.is_empty() { "" } else { " · ${e.location}" }}</p>
+    <p class="badges">${state_badge(c, e)}$mine${ui.when(full, ui.badge(c.t("Full"), "warn"))}</p>
+    </div></li>
+    """
+}
+
+priv fn list_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let past = c.query("past") == "1"
+    let manager = c.can("events.manage")
+    let range = if past { "$VISIBLE AND NOT ($UPCOMING)" } else { UPCOMING }
+    let drafts = if past { "0" } else { "e.status = 'draft'" }
+    let q = db.sql("""
+        SELECT x.*, (SELECT status FROM rsvps WHERE event_id = x.id AND user_id = ?3) AS mine FROM ($SELECT
+        WHERE ($range) OR (?4 AND $drafts) ORDER BY e.starts_at ${if past { "DESC" } else { "" }} LIMIT ?5 OFFSET ?6) x
+        """).int(c.now).flag(c.logged_in()).int(c.user_id()).flag(manager)
+    let rows: Vec<Event> = cms.paged_sql(q, c.page_number()).all()?
+    let more = ui.has_more(mut rows)
+    let other = if past { markup"<a href='/events'>${c.t("Upcoming events")}</a>" } else { markup"<a href='/events?past=1'>${c.t("Past events")}</a>" }
+    let title = if past { c.t("Past events") } else { c.t("Events") }
+    ui.page(mut c, title, markup"""
+        <div class="narrow">
+        ${ui.heading(title, actions: ui.when(manager, ui.link_button("/events/new", c.t("New event"))))}
+        ${ui.when(rows.len() == 0, ui.empty(if past { c.t("No past events.") } else { c.t("No upcoming events.") }))}
+        <ul class="events">${rows.map { e => event_row(c, e) }}</ul>
+        ${ui.pager(c, more, if past { "past=1&" } else { "" })}
+        <p class="after-form">$other <a href="/events/calendar.ics">${c.t("Add to your calendar")}</a></p>
+        </div>
+        """)?
+}
+
+priv fn rsvp_fields(c: cms.Ctx, e: Event, current: Rsvp) -> html.Html {
+    let choices: Vec<str> = ["going", "maybe", "declined"]
+    let answers = choices.map { a =>
+        let on = current.status == a || (a == "going" && current.status == "waitlist")
+        markup"<label><input type='radio' name='answer' value='$a' required ${html.flag("checked", on)}><span>${c.t(answer_label(a))}</span></label>"
+    }
+    let sizes: Vec<(str, str)> = []
+    for n in 1..e.max_party + 1 { sizes.push(("$n", "$n")) }
+    markup"""
+    <fieldset class="choices"><legend>${c.t("Will you come?")}</legend>$answers</fieldset>
+    ${ui.when(e.max_party > 1, ui.select(c.t("How many people, including you?"), "party", "${current.party}", sizes))}
+    ${ui.field(c.t("Note for the organizers"), "note", value: current.note.clone(), help: c.t("Optional. For example, dietary needs or accessibility."))}
+    """
+}
+
+priv fn read_answer(f: cms.Form, e: Event) -> Answer fails { cms.Stop } {
+    let status = f.text("answer")?
+    if !kit.has(["going", "maybe", "declined"], status) { fail .User("Choose an answer.") }
+    Answer { status, party: f.number("party", 1, e.max_party)? ?? 1, note: f.text("note")? }
+}
+
+/// The form that fits this visitor, or why there is none.
+priv fn rsvp_form(c: cms.Ctx, e: Event, mine: Option<Rsvp>) -> html.Html {
+    if !e.is_open(c.now) { return markup"<p>${c.t("Responses are closed.")}</p>" }
+    let anyone = e.rsvp == "anyone"
+    if c.logged_in() {
+        if !anyone && !c.can("events.respond") { return markup"<p>${c.t("Your account cannot respond to events.")}</p>" }
+        let label = if mine is .Some(_) { c.t("Update response") } else { c.t("Send response") }
+        return markup"<form method='post' action='/events/${e.id}/rsvp' class='stack'>${rsvp_fields(c, e, mine ?? Rsvp {})}<button>$label</button></form>"
+    }
+    if !anyone { return ui.link_button("/login?next=/events/${e.id}", c.t("Log in to respond")) }
+    markup"""
+    <form method="post" action="/events/${e.id}/guest" class="stack">
+    ${ui.field(c.t("Your name"), "name", required: true, max: 80, autocomplete: "name")}
+    ${ui.field(c.t("Email"), "email", kind: "email", required: true, autocomplete: "email")}
+    ${rsvp_fields(c, e, Rsvp {})}
+    ${ui.honeypot()}
+    <button>${c.t("Send response")}</button>
+    <p class="help"><a href="/login?next=/events/${e.id}">${c.t("Have an account? Log in to respond faster.")}</a></p>
+    </form>
+    """
+}
+
+priv fn rsvp_panel(c: cms.Ctx, e: Event, mine: Option<Rsvp>) -> html.Html needs { cms.Host } {
+    if e.rsvp == "off" || e.status == "cancelled" { return ui.none() }
+    let seats = c.tn("{n} person confirmed", "{n} people confirmed", e.seats_taken)
+    if e.capacity is .Some(n) {
+        let left = n - e.seats_taken
+        seats.push(" · ${if left > 0 { c.tn("{n} seat left", "{n} seats left", left) } else { c.t("Full, with a waitlist") }}")
+    }
+    let state = if mine is .Some(r) { markup"<p>${answer_badge(c, r.status)}</p>" } else { ui.none() }
+    let until = ui.when(e.is_open(c.now) && e.deadline is .Some(_),
+        markup"<p class='help'>${c.tv("Respond until {date}.", [("date", c.date_time(e.closes_at()))])}</p>")
+    markup"""
+    <section class="panel" id="rsvp"><h2>${c.t("Confirm your attendance")}</h2>
+    <p class="meta">$seats</p>
+    $state
+    ${rsvp_form(c, e, mine)}
+    $until
+    </section>
+    """
+}
+
+priv fn event_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let e = load(c)?
+    let mine: Option<Rsvp> = db.sql("SELECT * FROM rsvps WHERE event_id = ? AND user_id = ?").int(e.id).int(c.user_id()).first()?
+    let people: Vec<Guest> = if !c.logged_in() || !c.setting_on("events.show_attendees") { [] } else {
+        db.sql("SELECT COALESCE(u.name, r.name) AS name, r.party FROM rsvps r LEFT JOIN users u ON u.id = r.user_id WHERE r.event_id = ? AND r.status = 'going' ORDER BY r.id LIMIT 200")
+            .int(e.id).all()?
+    }
+    let guests = people.map { p => markup"<li>${ui.person(c, p.name)}${if p.party > 1 { " +${p.party - 1}" } else { "" }}</li>" }
+    let place = if e.location.is_empty() { ui.none() } else if kit.is_web_address(e.location) {
+        markup"<p class='sub'><a href='${e.location}' rel='noopener'>${e.location}</a></p>"
+    } else { markup"<p class='sub'>${e.location}</p>" }
+    let manager = c.can("events.manage")
+    let edit = ui.when(manager, ui.link_button("/events/${e.id}/edit", c.t("Edit"), true))
+    let responses = ui.when(manager || c.can("events.checkin"), ui.link_button("/events/${e.id}/attendees", c.t("Responses"), true))
+    ui.page(mut c, e.title, markup"""
+        <div class="event-head">${date_block(c, e.starts_at)}
+        <div><h1>${e.title}</h1><p class="sub">${span(c, e)}</p>$place${state_badge(c, e)}</div>
+        <div class="actions">$edit$responses</div>
+        </div>
+        <div class="columns">
+        <div class="col">
+        ${ui.when(!e.body.is_empty(), ui.prose(e.body))}
+        ${ui.when(people.len() > 0, markup"<section><h2>${c.t("Who is going")}</h2><ul class='people'>$guests</ul></section>")}
+        </div>
+        <aside class="col">
+        ${rsvp_panel(c, e, mine)}
+        <p><a href="/events/${e.id}/event.ics">${c.t("Add to your calendar")}</a></p>
+        </aside>
+        </div>
+        """)?
+}
+
+/// The event at this address, if the visitor may see it.
+priv fn load(c: cms.Ctx) -> Event needs { cms.Host } fails { cms.Stop } {
+    let e: Event = db.sql("$SELECT WHERE e.id = ?").int(c.id()).found()?
+    if !c.can("events.manage") {
+        if e.status == "draft" { fail .NotFound }
+        if e.members_only == 1 && !c.logged_in() { fail .Denied }
+    }
+    e
+}
+
+// ---------- Editing ----------
+
+/// A moment as a date field expects it. Empty when there is none.
+priv fn local(c: cms.Ctx, ms: Option<i64>) -> str needs { cms.Host } { if ms is .Some(at) { c.to_local(at) } else { "" } }
+
+priv fn form(c: cms.Ctx, e: Event) -> html.Html needs { cms.Host } {
+    let new = e.id == 0
+    let audience: Vec<(str, str)> = [("members", c.t("Members")), ("anyone", c.t("Anyone, with name and email")), ("off", c.t("No responses needed"))]
+    let states: Vec<(str, str)> = [("published", c.t("Published")), ("draft", c.t("Draft"))]
+    if !new { states.push(("cancelled", c.t("Cancelled"))) }
+    markup"""
+    <form method="post" class="stack">
+    ${ui.field(c.t("Title"), "title", value: e.title.clone(), required: true)}
+    <div class="pair">
+    ${ui.field(c.t("Starts"), "starts_at", kind: "datetime-local", value: if new { "" } else { c.to_local(e.starts_at) }, required: true, help: c.tz.clone())}
+    ${ui.field(c.t("Ends"), "ends_at", kind: "datetime-local", value: local(c, e.ends_at), help: c.t("Optional"))}
+    </div>
+    ${ui.field(c.t("Place or link"), "location", value: e.location.clone(), max: 300)}
+    ${ui.editor(c, c.t("Description"), "body", value: e.body.clone())}
+    ${ui.audience(c, e.members_only)}
+    ${ui.select(c.t("Who can respond"), "rsvp", e.rsvp, audience)}
+    <div class="pair">
+    ${ui.field(c.t("Seats"), "capacity", kind: "number", least: .Some(1), value: if e.capacity is .Some(n) { "$n" } else { "" }, help: c.t("Empty means no limit. After that, people join a waitlist."))}
+    ${ui.field(c.t("Largest group per response"), "max_party", kind: "number", least: .Some(1), most: .Some(20), value: "${e.max_party}")}
+    </div>
+    ${ui.field(c.t("Respond until"), "deadline", kind: "datetime-local", value: local(c, e.deadline), help: c.t("Empty means until it starts."))}
+    ${ui.select(c.t("Status"), "status", e.status, states)}
+    <button>${c.t("Save")}</button>
+    </form>
+    """
+}
+
+/// Saves the form over `old`, or as a new event when it has no id. Tells people about a change of plans.
+priv fn save(c: cms.Ctx, old: Event) -> i64 needs { cms.Host } fails { cms.Stop } {
+    let f = c.form()
+    let title = f.text("title", required: true)?
+    let location = f.text("location", max: 300)?
+    let ends = f.moment(c, "ends_at")?
+    let .Some(starts) = f.moment(c, "starts_at")? else { fail .User("Please fill in all the required fields.") }
+    if ends is .Some(at) { if at <= starts { fail .User("The event must end after it starts.") } }
+    let status = f.one_of("status", ["published", "draft", "cancelled"])
+    let sql = if old.id == 0 {
+        """
+        INSERT INTO events (title, body, location, starts_at, ends_at, capacity, max_party, deadline, rsvp, members_only, status, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+        """
+    } else {
+        """
+        UPDATE events SET title = ?, body = ?, location = ?, starts_at = ?, ends_at = ?, capacity = ?, max_party = ?, deadline = ?, rsvp = ?,
+        members_only = ?, status = ?, reminded = CASE WHEN starts_at = ? THEN reminded ELSE 0 END WHERE id = ? RETURNING id
+        """
+    }
+    let q = db.sql(sql).text(title).text(f.body("body")?).text(location).int(starts).opt_int(ends).opt_int(f.number("capacity", 1)?)
+        .int(f.number("max_party", 1, 20)? ?? 1).opt_int(f.moment(c, "deadline")?).text(f.one_of("rsvp", ["members", "anyone", "off"]))
+        .flag(f.on("members_only")).text(status)
+    let saved: db.Id = if old.id == 0 { q.int(c.user_id()).found()? } else { q.int(starts).int(old.id).found()? }
+    c.audit("event.save", title)?
+    if old.status == "published" && old.id != 0 {
+        let text = if status == "cancelled" { "“{title}” was cancelled" }
+            else if status == "published" && (old.starts_at != starts || old.location != location) { "The time or place of “{title}” changed" } else { "" }
+        if !text.is_empty() {
+            let people: Vec<Rsvp> = db.sql("SELECT * FROM rsvps WHERE event_id = ? AND status != 'declined'").int(old.id).all()?
+            tell(c, Event { id: old.id, title: title.clone(), location: location.clone() }, people, text, [])?
+        }
+    }
+    promote(c, saved.id)?
+    saved.id
+}
+
+// ---------- Responses from people without an account ----------
+
+priv fn guest_rsvp(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let e = load(c)?
+    if e.rsvp != "anyone" || !e.is_open(c.now) { fail .User("Responses are closed.") }
+    let f = c.form()
+    if f.is_robot() { return c.go("/events/${e.id}") }
+    if c.limited("guest-rsvp:${c.req.ip}", 20, kit.HOUR)? { fail .User(cms.TOO_MANY) }
+    let token = cms.random_token(16)
+    let email = f.email()?
+    let status = respond_as_guest(c, e, f.text("name", required: true, max: 80)?, email, token, read_answer(f, e)?)?
+    let path = "/events/response/$token"
+    let told = confirmation(c, status)
+    c.send([cms.Mail {
+        to: email
+        subject: "${c.t(answer_label(status))}: ${e.title}"
+        text: "$told\n\n${e.title}\n${span(c, e)}\n${e.location}\n\n${c.t("To change or cancel your response:")}\n${c.req.origin}$path"
+    }])
+    c.flash(told)
+    c.go(path)
+}
+
+/// The response that the secret link belongs to.
+priv fn by_token(c: cms.Ctx) -> Rsvp needs { cms.Host } fails { cms.Stop } {
+    db.sql("SELECT * FROM rsvps WHERE token_hash = ?").text(cms.sha256(c.arg(0))).found()?
+}
+priv fn event_of(r: Rsvp) -> Event needs { cms.Host } fails { cms.Stop } { db.sql("$SELECT WHERE e.id = ?").int(r.event_id).found()? }
+
+priv fn response_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let r = by_token(c)?
+    let e = event_of(r)?
+    let note = if c.can_email() { c.t("We also sent this link to your email. Use it to change or cancel your response.") } else {
+        c.t("Save this link. It is how you change or cancel your response.")
+    }
+    let edit = if !e.is_open(c.now) { markup"<p>${c.t("Responses are closed.")}</p>" } else {
+        markup"<form method='post' class='stack panel'>${rsvp_fields(c, e, r)}<button>${c.t("Update response")}</button></form>"
+    }
+    ui.page(mut c, e.title, markup"""
+        <div class="narrow">
+        ${ui.heading(e.title, sub: ui.text(span(c, e)))}
+        <p>${r.name ?? ""} ${answer_badge(c, r.status)} ${ui.when(e.status == "cancelled", ui.badge(c.t("Cancelled"), "bad"))}</p>
+        <p>$note</p>
+        ${ui.copy_box(c, "${c.req.origin}${c.req.path}")}
+        $edit
+        <p><a href="/events/${e.id}">${c.t("See the event")}</a></p>
+        </div>
+        """)?
+}
+
+// ---------- For organizers ----------
+
+priv fn attendees(id: i64) -> Vec<Rsvp> needs { cms.Host } fails { cms.Stop } {
+    db.sql("""
+        SELECT r.id, r.event_id, r.user_id, r.status, r.party, r.note, r.checked_in_at, COALESCE(u.name, r.name) AS name, COALESCE(u.email, r.email) AS email
+        FROM rsvps r LEFT JOIN users u ON u.id = r.user_id WHERE r.event_id = ?
+        ORDER BY instr('going,waitlist,maybe,declined', r.status), CASE r.status WHEN 'waitlist' THEN r.queued_at END, COALESCE(u.name, r.name) COLLATE NOCASE LIMIT 2000
+        """).int(id).all()?
+}
+
+priv fn attendees_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let manager = c.can("events.manage")
+    if !manager { c.must("events.checkin")? }
+    let e = load(c)?
+    let rows = attendees(e.id)?
+    let arrived: i64 = 0
+    for r in rows { if r.checked_in_at is .Some(_) { arrived += r.party } }
+    let lines = rows.map { r =>
+        let here = r.checked_in_at is .Some(_)
+        let when = if r.checked_in_at is .Some(at) { ui.date_time(c, at) } else { ui.none() }
+        let mark = ui.when(c.can("events.checkin"), ui.action("/events/${e.id}/checkin/${r.id}", if here { c.t("Undo") } else { c.t("Arrived") },
+            kind: if here { "link" } else { "secondary" }, name: "on", value: if here { "0" } else { "1" }))
+        let guest = ui.when(r.user_id is .None, markup"<span class='meta'> (${c.t("no account")})</span>")
+        let email = ui.when(manager, markup"<br><span class='meta'>${r.email ?? ""}</span>")
+        markup"<tr><td>${ui.person(c, r.name)}$guest$email</td><td>${answer_badge(c, r.status)}</td><td>${r.party}</td><td>${r.note}</td><td>$when $mark</td></tr>"
+    }
+    let list = if rows.len() == 0 { ui.empty(c.t("Nobody responded yet.")) } else {
+        ui.table([c.t("Name"), c.t("Response"), c.t("People"), c.t("Note"), c.t("Check-in")], lines)
+    }
+    let title = c.t("Responses")
+    let totals = c.tv("{going} confirmed, {arrived} arrived", [("going", "${e.seats_taken}"), ("arrived", "$arrived")])
+    ui.page(mut c, title, markup"""
+        ${ui.heading(title, sub: markup"<a href='/events/${e.id}'>${e.title}</a> · $totals",
+            actions: ui.when(manager, ui.link_button("/events/${e.id}/attendees.csv", c.t("Download spreadsheet"), true)))}
+        $list
+        """)?
+}
+
+priv fn attendees_csv(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    c.must("events.manage")?
+    let e = load(c)?
+    // The mark at the start tells spreadsheet programs that the text is UTF-8.
+    let out = "\u{feff}"
+    out.push(kit.csv_row([c.t("Name"), c.t("Email"), c.t("Response"), c.t("People"), c.t("Note"), c.t("Check-in")]))
+    for r in attendees(e.id)? {
+        let at = local(c, r.checked_in_at).replace("T", " ")
+        let name = r.name.clone() ?? ""
+        let email = r.email.clone() ?? ""
+        out.push(kit.csv_row([name, email, c.t(answer_label(r.status)), "${r.party}", r.note.clone(), at]))
+    }
+    c.header("content-disposition", "attachment; filename=\"event-${e.id}.csv\"")
+    cms.text_reply("text/csv; charset=utf-8", move out)
+}
+
+pub layer Events: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "events"
+            name: "Events"
+            description: "Calendar, attendance confirmation with seats and waitlist, check-in and reminders."
+            permissions: [
+                cms.Permission { key: "events.manage", label: "Create events and see who responded", roles: ["editor"] },
+                cms.Permission { key: "events.respond", label: "Respond to events", roles: ["member"] },
+                cms.Permission { key: "events.checkin", label: "Check people in at events", roles: ["editor", "moderator"] },
+            ]
+            settings: [
+                cms.Setting { key: "show_attendees", label: "Members can see who is going", kind: .Bool, default: "1" },
+                cms.Setting { key: "reminders", label: "Remind people the day before", kind: .Bool, default: "1" },
+            ]
+            nav: [cms.NavItem { href: "/events", label: "Events" }]
+            home_aside: true
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE events (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, location TEXT NOT NULL,
+                  starts_at INTEGER NOT NULL, ends_at INTEGER, capacity INTEGER, max_party INTEGER NOT NULL, deadline INTEGER,
+                  rsvp TEXT NOT NULL, members_only INTEGER NOT NULL, status TEXT NOT NULL, user_id INTEGER, reminded INTEGER NOT NULL DEFAULT 0
+                )
+                """,
+                "CREATE INDEX events_start ON events(starts_at)",
+                """
+                CREATE TABLE rsvps (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                  user_id INTEGER, name TEXT NOT NULL, email TEXT, token_hash TEXT UNIQUE,
+                  status TEXT NOT NULL, party INTEGER NOT NULL, note TEXT NOT NULL,
+                  checked_in_at INTEGER, created_at INTEGER NOT NULL, queued_at INTEGER NOT NULL,
+                  UNIQUE (event_id, user_id), UNIQUE (event_id, email)
+                )
+                """,
+                "CREATE INDEX rsvps_user ON rsvps(user_id)",
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if c.on("GET", "/") { return list_page(mut c)? }
+        if c.on("GET", "/calendar.ics") {
+            let rows: Vec<Event> = db.sql("$SELECT WHERE $VISIBLE AND e.starts_at > ?1 ORDER BY e.starts_at LIMIT 200").int(c.now - 90 * kit.DAY).int(0).all()?
+            return cms.text_reply("text/calendar; charset=utf-8", calendar(c, rows))
+        }
+        if c.on("GET", "/{id}/event.ics") { return cms.text_reply("text/calendar; charset=utf-8", calendar(c, [load(c)?])) }
+        if c.on("GET", "/new") {
+            c.must("events.manage")?
+            let title = c.t("New event")
+            return ui.page(mut c, title, markup"<div class='narrow'>${ui.heading(title)}${form(c, Event {})}</div>")?
+        }
+        if c.on("POST", "/new") {
+            c.must("events.manage")?
+            return c.go("/events/${save(c, Event {})?}")
+        }
+
+        if c.on("GET", "/{id}") { return event_page(mut c)? }
+        if c.on("POST", "/{id}/rsvp") {
+            let user = c.must_login()?
+            let e = load(c)?
+            if e.rsvp != "anyone" { c.must("events.respond")? }
+            if !e.is_open(c.now) { fail .User("Responses are closed.") }
+            let status = respond(c, e, user, read_answer(c.form(), e)?)?
+            c.flash(confirmation(c, status))
+            return c.go("/events/${e.id}")
+        }
+        if c.on("POST", "/{id}/guest") { return guest_rsvp(mut c)? }
+        if c.on("GET", "/response/{token}") { return response_page(mut c)? }
+        if c.on("POST", "/response/{token}") {
+            let r = by_token(c)?
+            let e = event_of(r)?
+            if !e.is_open(c.now) { fail .User("Responses are closed.") }
+            let status = change(c, e, r.id, read_answer(c.form(), e)?)?
+            c.flash(confirmation(c, status))
+            return c.go(c.req.path)
+        }
+
+        if c.on("GET", "/{id}/attendees") { return attendees_page(mut c)? }
+        if c.on("GET", "/{id}/attendees.csv") { return attendees_csv(mut c)? }
+        if c.on("POST", "/{id}/checkin/{id}") {
+            c.must("events.checkin")?
+            let at: Option<i64> = if c.form().on("on") { .Some(c.now) } else { .None }
+            let _ = db.sql("UPDATE rsvps SET checked_in_at = ? WHERE id = ? AND event_id = ?").opt_int(at).int(c.id(1)).int(c.id()).run()?
+            return c.go("/events/${c.id()}/attendees")
+        }
+
+        if c.on("GET", "/{id}/edit") {
+            c.must("events.manage")?
+            let e = load(c)?
+            let delete = ui.action("/events/${e.id}/delete", c.t("Delete"), kind: "danger",
+                confirm: c.t("Delete this event and all its responses? To tell people it is off, cancel it instead."))
+            return ui.page(mut c, e.title, markup"<div class='narrow'>${ui.heading(c.t("Edit"), actions: delete)}${form(c, e)}</div>")?
+        }
+        if c.on("POST", "/{id}/edit") {
+            c.must("events.manage")?
+            let id = save(c, load(c)?)?
+            c.flash(c.t("Saved."))
+            return c.go("/events/$id")
+        }
+        if c.on("POST", "/{id}/delete") {
+            c.must("events.manage")?
+            let e = load(c)?
+            let _ = db.sql("DELETE FROM events WHERE id = ?").int(e.id).run()?
+            c.audit("event.delete", e.title)?
+            return c.go("/events")
+        }
+        fail .NotFound
+    }
+
+    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
+        let rows: Vec<Event> = db.sql("$SELECT WHERE $UPCOMING ORDER BY e.starts_at LIMIT 5").int(c.now).flag(c.logged_in()).all()?
+        if rows.len() == 0 { return .None }
+        .Some(markup"<section class='block'><h2><a href='/events'>${c.t("Upcoming events")}</a></h2><ul class='events'>${rows.map { e => event_row(c, e) }}</ul></section>")
+    }
+
+    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Event> = db.sql("""
+            $SELECT WHERE $VISIBLE AND ?1 AND (instr(lower(e.title), lower(?3)) OR instr(lower(e.body), lower(?3)) OR instr(lower(e.location), lower(?3)))
+            ORDER BY e.starts_at DESC LIMIT 10
+            """).int(c.now).flag(c.logged_in()).text(query).all()?
+        rows.map { e => cms.Hit { title: e.title.clone(), url: "/events/${e.id}", kind: "Event", excerpt: "${c.date_time(e.starts_at)}. ${kit.excerpt(e.body)}" } }
+    }
+
+    fn scheduled(c: cms.Ctx) fails { cms.Stop } {
+        let waiting = db.sql("""
+            SELECT DISTINCT e.id FROM events e JOIN rsvps r ON r.event_id = e.id AND r.status = 'waitlist' WHERE e.status = 'published' AND e.starts_at > ? LIMIT 20
+            """).int(c.now).ids()?
+        for id in waiting { promote(c, id)? }
+
+        if !c.setting_on("events.reminders") { return }
+        // Marks first and sends after: a failed reminder is better than one every hour.
+        let soon: Vec<Event> = db.sql("UPDATE events SET reminded = 1 WHERE reminded = 0 AND status = 'published' AND starts_at BETWEEN ? AND ? RETURNING *")
+            .int(c.now).int(c.now + kit.DAY).all()?
+        for e in soon {
+            let people: Vec<Rsvp> = db.sql("SELECT * FROM rsvps WHERE event_id = ? AND status IN ('going', 'maybe')").int(e.id).all()?
+            tell(c, e, people, "Reminder: “{title}” is on {date}", [("date", c.date_time(e.starts_at))])?
+        }
+    }
+
+    fn user_deleted(c: cms.Ctx, user: i64) fails { cms.Stop } {
+        let freed = db.sql("DELETE FROM rsvps WHERE user_id = ? RETURNING event_id AS id").int(user).ids()?
+        freed.truncate(20)
+        for id in freed { promote(c, id)? }
+    }
+}

@@ -1,0 +1,369 @@
+/// The parts pages are made of. In `markup"..."` templates every value is escaped for the place where
+/// it stands, so text from people is always shown as text.
+namespace ui
+
+pub fn none() -> html.Html { html.Html.empty() }
+
+// ---------- Page shell ----------
+
+pub fn admin_nav(c: cms.Ctx) -> Vec<cms.NavItem> {
+    let all: Vec<cms.NavItem> = []
+    if c.can("users.view") || c.can("users.manage") { all.push(cms.NavItem { href: "/admin/users", label: "People" }) }
+    all.push(cms.NavItem { href: "/admin/roles", label: "Roles", permission: "roles.manage" })
+    all.push(cms.NavItem { href: "/admin/files", label: "Files", permission: "files.manage" })
+    all.push(cms.NavItem { href: "/admin/plugins", label: "Plugins", permission: "settings.manage" })
+    all.push(cms.NavItem { href: "/admin/settings", label: "Settings", permission: "settings.manage" })
+    all.push(cms.NavItem { href: "/admin/audit", label: "Activity", permission: "audit.view" })
+    for info in c.infos {
+        if c.is_on(info.id) { for item in info.admin_nav { all.push(item.clone()) } }
+    }
+    all.filter { i => i.permission.is_empty() || c.can(i.permission) }
+}
+
+priv fn nav_link(c: cms.Ctx, item: cms.NavItem) -> html.Html {
+    let here = c.req.path == item.href || c.req.path.starts_with("${item.href}/")
+    markup"""
+    <a href="${item.href}" ${html.attr_if("aria-current", "page", here)}>${c.t(item.label)}</a>
+    """
+}
+
+priv fn icon_search() -> html.Html {
+    markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Zm5 12 5 5'></path></svg>"
+}
+priv fn icon_bell() -> html.Html {
+    markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7Zm4 11h4'></path></svg>"
+}
+
+priv fn account_links(c: cms.Ctx, locked: bool) -> html.Html {
+    let search = if locked { none() } else { markup"<a href='/search' aria-label='${c.t("Search")}'>${icon_search()}</a>" }
+    if !c.logged_in() {
+        let join = if c.setting("site.registration") == "closed" { none() } else { markup"<a class='button small' href='/register'>${c.t("Join")}</a>" }
+        return markup"$search<a href='/login'>${c.t("Log in")}</a>$join"
+    }
+    let unread = if c.unread > 99 { "99+" } else { "${c.unread}" }
+    let count = if c.unread > 0 { markup"<span class='count'>$unread</span>" } else { none() }
+    let admin = if admin_nav(c).len() > 0 { markup"<a href='/admin'>${c.t("Admin")}</a>" } else { none() }
+    markup"""
+    $search<a href="/notifications" class="bell" aria-label="${c.tn("{n} unread notification", "{n} unread notifications", c.unread)}">${icon_bell()}$count</a>
+    $admin
+    <a href="/account">${c.t("Account")}</a>
+    """
+}
+
+priv fn flash(mut c: cms.Ctx) -> html.Html {
+    let sent = c.cookie("flash")
+    if sent.is_empty() { return none() }
+    c.header("set-cookie", "flash=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    let text = ""
+    std.enc.push_percent_decode_lossy(mut text, sent)
+    markup"<p class='flash' role='status'>$text</p>"
+}
+
+pub struct PageOptions {
+    pub status: u64 = 200
+    /// Leaves out the menu and the footer.
+    pub bare: bool = false
+}
+
+/// A public page.
+pub fn page(mut c: cms.Ctx, title: str, body: html.Html, o: PageOptions = PageOptions {}) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let name = c.setting("site.name")
+    let logo = c.setting("site.logo")
+    let tagline = c.setting("site.tagline")
+    let locked = c.setting_on("site.private") && !c.logged_in()
+    let nav: Vec<html.Html> = []
+    if !o.bare && !locked {
+        for item in cms.ask(mut c, .Menu)?.menu {
+            if item.permission.is_empty() || c.can(item.permission) { nav.push(nav_link(c, item)) }
+        }
+    }
+    let menu_button = if nav.len() == 0 { none() } else {
+        markup"<button class='menu-button' type='button' aria-expanded='false' aria-controls='site-nav'>${c.t("Menu")}</button>"
+    }
+    let header = if o.bare { none() } else {
+        markup"""
+        $menu_button
+        <nav id="site-nav" class="site-nav" aria-label="${c.t("Main")}">$nav</nav>
+        <div class="account">${account_links(c, locked)}</div>
+        """
+    }
+    let foot = c.setting("site.footer")
+    let footer = if o.bare { none() } else {
+        markup"<footer class='site-footer'><div class='wrap'><span>${if foot.is_empty() { name.clone() } else { foot }}</span></div></footer>"
+    }
+    let full_title = if title.is_empty() { name.clone() } else { "$title · $name" }
+    let about = if tagline.is_empty() { none() } else { markup"<meta name='description' content='$tagline'>" }
+    let mark = if logo.is_empty() { none() } else { markup"<img src='$logo' alt=''>" }
+    let icon = if logo.is_empty() { "/icon.svg" } else { logo.clone() }
+    let message = flash(mut c)
+    let whole = markup"""
+        <!DOCTYPE html>
+        <html lang="${c.locale}">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>$full_title</title>
+        $about
+        <link rel="icon" href="$icon">
+        <link rel="stylesheet" href="/style.css">
+        <link rel="stylesheet" href="/theme.css?c=${kit.url_part(c.setting("site.color"))}">
+        <script src="/app.js" defer></script>
+        </head>
+        <body>
+        <a class="skip" href="#content">${c.t("Skip to content")}</a>
+        <header class="site-header"><div class="wrap"><a class="brand" href="/">$mark<span>$name</span></a>$header</div></header>
+        <main id="content" class="wrap">$message$body</main>
+        $footer
+        </body>
+        </html>
+        """
+    let text = whole.into_str()
+    if markup.broken(text) is .Some(start) { fail .Broken("A template is malformed: $start") }
+    cms.Reply { status: o.status, body: text }
+}
+
+/// A page inside the admin area.
+pub fn admin_page(mut c: cms.Ctx, title: str, body: html.Html) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let links = admin_nav(c).map { i => nav_link(c, i) }
+    let home = c.req.path == "/admin"
+    page(mut c, title, markup"""
+        <div class="admin">
+        <nav class="admin-nav" aria-label="${c.t("Admin")}"><a href="/admin" ${html.attr_if("aria-current", "page", home)}>${c.t("Overview")}</a>$links</nav>
+        <div class="admin-body">$body</div>
+        </div>
+        """)?
+}
+
+// ---------- Building blocks ----------
+
+pub fn when(on: bool, block: html.Html) -> html.Html { if on { block.clone() } else { none() } }
+
+pub struct HeadingOptions {
+    /// A line under the title.
+    pub sub: html.Html = html.Html.empty()
+    /// Buttons beside it.
+    pub actions: html.Html = html.Html.empty()
+}
+/// The title of a page.
+pub fn heading(title: str, o: HeadingOptions = HeadingOptions {}) -> html.Html {
+    markup"""
+    <div class="heading"><div><h1>$title</h1>${when(!o.sub.is_empty(), markup"<p class='sub'>${o.sub}</p>")}</div>${when(!o.actions.is_empty(), markup"<div class='actions'>${o.actions}</div>")}</div>
+    """
+}
+pub fn text(s: str) -> html.Html { markup"$s" }
+
+/// A Markdown text written by a person.
+pub fn prose(source: str) -> html.Html { markup"<div class='prose'>${kit.markdown(source)}</div>" }
+pub fn empty(message: str) -> html.Html { markup"<div class='empty'>$message</div>" }
+
+/// `tone` is "good", "warn", "bad" or nothing.
+pub fn badge(label: str, tone: str = "") -> html.Html { markup"<span class='badge $tone'>$label</span>" }
+
+pub fn date_time(c: cms.Ctx, ms: i64) -> html.Html needs { cms.Host } { markup"<time datetime='${kit.iso(ms)}'>${c.date_time(ms)}</time>" }
+pub fn date(c: cms.Ctx, ms: i64) -> html.Html needs { cms.Host } { markup"<time datetime='${kit.iso(ms)}'>${c.date(ms)}</time>" }
+
+pub fn person(c: cms.Ctx, name: Option<str>) -> html.Html {
+    let shown = name ?? ""
+    markup"<span class='person'>${if shown.is_empty() { c.t("Former member") } else { shown }}</span>"
+}
+
+pub fn link_button(url: str, label: str, secondary: bool = false) -> html.Html {
+    markup"<a class='${if secondary { "button secondary" } else { "button" }}' href='$url'>$label</a>"
+}
+
+// ---------- Forms ----------
+
+pub struct FieldOptions {
+    pub value: str = ""
+    pub kind: str = "text"
+    pub help: str = ""
+    pub required: bool = false
+    pub max: u64 = 200
+    pub placeholder: str = ""
+    pub autocomplete: str = ""
+    /// Limits of a number.
+    pub least: Option<i64> = .None
+    pub most: Option<i64> = .None
+    pub rows: u64 = 4
+    /// Offers these while typing.
+    pub suggest: Vec<str> = []
+}
+
+priv fn help_text(help: str) -> html.Html { when(!help.is_empty(), markup"<span class='help'>$help</span>") }
+priv fn some(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }
+priv fn number_text(n: Option<i64>) -> Option<str> { if n is .Some(x) { .Some("$x") } else { .None } }
+
+pub fn field(label: str, name: str, o: FieldOptions = FieldOptions {}) -> html.Html {
+    let attrs = html.Attrs.new().set_if_some("maxlength", if o.kind == "text" { .Some("${o.max}") } else { .None })
+        .set_if_some("placeholder", some(o.placeholder)).set_if_some("autocomplete", some(o.autocomplete))
+        .set_if_some("min", number_text(o.least)).set_if_some("max", number_text(o.most)).flag("required", o.required)
+        .set_if_some("list", if o.suggest.len() > 0 { .Some("list-$name") } else { .None })
+    let suggestions = when(o.suggest.len() > 0, markup"<datalist id='list-$name'>${o.suggest.map { x => markup"<option value='$x'></option>" }}</datalist>")
+    markup"""
+    <label class="field"><span class="label">$label</span><input type="${o.kind}" name="$name" value="${o.value}" $attrs>$suggestions${help_text(o.help)}</label>
+    """
+}
+
+pub fn text_area(label: str, name: str, o: FieldOptions = FieldOptions {}) -> html.Html {
+    // Browsers drop the first line break inside a textarea, so one is added.
+    markup"""
+    <label class="field"><span class="label">$label</span><textarea name="$name" rows="${o.rows}" maxlength="2000" ${html.flag("required", o.required)}>
+    ${o.value}</textarea>${help_text(o.help)}</label>
+    """
+}
+
+pub struct EditorOptions {
+    pub value: str = ""
+    pub required: bool = false
+    pub rows: u64 = 10
+}
+/// Text area with formatting buttons, upload and preview. Works as a plain one without JavaScript.
+pub fn editor(c: cms.Ctx, label: str, name: str, o: EditorOptions = EditorOptions {}) -> html.Html {
+    let words: Vec<(str, str)> = []
+    for w in ["Bold", "Italic", "Heading", "List", "Quote", "Link", "Image", "Preview", "Write", "Uploading…", "Upload failed"] {
+        words.push((w.clone(), c.t(w)))
+    }
+    markup"""
+    <div class="field editor" data-editor ${html.attr_if("data-upload", "1", c.can("files.upload"))} data-words="${cms.vars_to_json(words)}">
+    <label class="label" for="f-$name">$label</label>
+    <textarea id="f-$name" name="$name" rows="${o.rows}" maxlength="50000" ${html.flag("required", o.required)}>
+    ${o.value}</textarea>
+    <span class="help">${c.t("You can format text with Markdown.")}</span>
+    </div>
+    """
+}
+
+/// Address of an image, with a button to upload one.
+pub fn image_field(c: cms.Ctx, label: str, name: str, value: str = "") -> html.Html {
+    markup"""
+    <div class="field" data-image-field data-error="${c.t("Upload failed")}">
+    <label class="label" for="f-$name">$label</label>
+    ${when(c.can("files.upload"), markup"<input type='file' accept='image/*' aria-label='$label'>")}
+    <input id="f-$name" name="$name" value="$value" maxlength="400" placeholder="/files/…">
+    <span class="help">${c.t("Address of an uploaded image, such as /files/…")}</span>
+    </div>
+    """
+}
+
+/// The choices of a list: value, text. Must stand alone, because browsers allow only options inside it.
+pub fn choices(name: str, value: str, options: Vec<(str, str)>, label: str = "") -> html.Html {
+    let b = html.Buffer.new()
+    b.element_with("select", { mut t =>
+        t.attr("name", name)
+        if !label.is_empty() { t.attr("aria-label", label) }
+    }, { mut list =>
+        for (v, text) in options {
+            list.element_with("option", { mut t =>
+                t.attr("value", v)
+                t.flag("selected", v == value)
+            }, { mut o => o.text(text) })
+        }
+    })
+    b.finish()
+}
+
+pub fn select(label: str, name: str, value: str, options: Vec<(str, str)>, help: str = "") -> html.Html {
+    markup"<label class='field'><span class='label'>$label</span>${choices(name, value, options)}${help_text(help)}</label>"
+}
+
+/// Who can see something: everyone, or only members. Read it with `f.on("members_only")`.
+pub fn audience(c: cms.Ctx, members_only: i64) -> html.Html {
+    select(c.t("Who can see it"), "members_only", "$members_only", [("0", c.t("Everyone")), ("1", c.t("Members"))])
+}
+
+pub struct CheckOptions {
+    pub value: str = "1"
+    pub help: str = ""
+    pub disabled: bool = false
+}
+pub fn check(label: str, name: str, on: bool, o: CheckOptions = CheckOptions {}) -> html.Html {
+    markup"""
+    <label class="check"><input type="checkbox" name="$name" value="${o.value}" ${html.flag("checked", on)} ${html.flag("disabled", o.disabled)}><span>$label${help_text(o.help)}</span></label>
+    """
+}
+
+pub struct ActionOptions {
+    /// "secondary", "primary", "danger" or "link".
+    pub kind: str = "secondary"
+    /// Asks this first.
+    pub confirm: str = ""
+    /// Sends one value along.
+    pub name: str = ""
+    pub value: str = "1"
+}
+/// A single button that submits a form.
+pub fn action(url: str, label: str, o: ActionOptions = ActionOptions {}) -> html.Html {
+    let extra = when(!o.name.is_empty(), markup"<input type='hidden' name='${o.name}' value='${o.value}'>")
+    markup"""
+    <form method="post" action="$url" class="inline" ${html.attr_if("data-confirm", o.confirm, !o.confirm.is_empty())}>$extra<button class="${if o.kind == "primary" { "" } else { o.kind.clone() }}">$label</button></form>
+    """
+}
+
+/// People never see this field. Programs that fill in every field do.
+pub fn honeypot() -> html.Html {
+    markup"<div class='trap' aria-hidden='true'><label>Website <input name='website' tabindex='-1' autocomplete='off'></label></div>"
+}
+
+/// A link with a button to copy it.
+pub fn copy_box(c: cms.Ctx, link: str) -> html.Html {
+    markup"""
+    <div class="copy"><input readonly value="$link" aria-label="${c.t("Link")}"><button type="button" data-copy data-done="${c.t("Copied")}">${c.t("Copy")}</button></div>
+    """
+}
+
+// ---------- Lists ----------
+
+/// Drops the extra row that `cms.paged_sql` asks for. True when there is another page.
+pub fn has_more<T>(mut rows: Vec<T>) -> bool {
+    let more = rows.len() > cms.PAGE_SIZE
+    rows.truncate(cms.PAGE_SIZE)
+    more
+}
+
+/// Links to the previous and next page. `query` keeps other values of the address, as "q=x&".
+pub fn pager(c: cms.Ctx, more: bool, query: str = "") -> html.Html {
+    let n = c.page_number()
+    if n == 1 && !more { return none() }
+    let back = if n > 1 { markup"<a href='?${query}page=${n - 1}' rel='prev'>${c.t("Previous")}</a>" } else { markup"<span></span>" }
+    let next = if more { markup"<a href='?${query}page=${n + 1}' rel='next'>${c.t("Next")}</a>" } else { none() }
+    markup"<nav class='pager' aria-label='${c.t("Pages")}'>$back$next</nav>"
+}
+
+/// Wraps rows of `<tr>` with a header.
+pub fn table(heads: Vec<str>, rows: Vec<html.Html>) -> html.Html {
+    markup"<div class='table'><table><thead><tr>${heads.map { h => markup"<th>$h</th>" }}</tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+// ---------- Settings and permissions ----------
+
+pub fn setting_fields(c: cms.Ctx, defs: Vec<cms.Setting>, prefix: str = "") -> Vec<html.Html> {
+    defs.map { d =>
+        let name = "$prefix${d.key}"
+        let value = c.setting(name)
+        let label = c.t(d.label)
+        let help = c.t(d.help)
+        match d.kind {
+            .Bool => check(label, name, c.setting_on(name), help: help),
+            .Markdown => editor(c, label, name, value: value),
+            .Image => image_field(c, label, name, value),
+            .Select => select(label, name, value, d.options.map { o => (o.0.clone(), c.t(o.1)) }, help),
+            .Number => field(label, name, value: value, kind: "number", help: help, required: d.required, least: .Some(0)),
+            .Color => field(label, name, value: value, kind: "color", help: help, required: d.required),
+            .Text => field(label, name, value: value, help: help, required: d.required),
+        }
+    }
+}
+
+priv fn permission_group(c: cms.Ctx, name: str, list: Vec<cms.Permission>, granted: Vec<str>) -> html.Html {
+    let boxes = list.map { p => check(c.t(p.label), "permission", kit.has(granted, p.key), value: p.key.clone(), disabled: !c.can(p.key)) }
+    markup"<fieldset><legend>${c.t(name)}</legend>$boxes</fieldset>"
+}
+
+/// Boxes for every permission, grouped by the plugin that declares them.
+pub fn permission_picker(c: cms.Ctx, granted: Vec<str>) -> Vec<html.Html> {
+    let out = [permission_group(c, "Site", cms.core_permissions(), granted)]
+    for info in c.infos {
+        if c.is_on(info.id) && info.permissions.len() > 0 { out.push(permission_group(c, info.name, info.permissions, granted)) }
+    }
+    out
+}

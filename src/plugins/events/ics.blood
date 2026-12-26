@@ -1,0 +1,44 @@
+/// Events as an iCalendar file, for phone and desktop calendars.
+namespace events
+
+/// Lines longer than 75 bytes must be folded, without splitting a character.
+priv fn fold(line: str) -> str {
+    let out = ""
+    let size: u64 = 0
+    for ch in line.chars() {
+        let one = ""
+        one.push_char(ch)
+        if size + one.len() > 74 {
+            out.push("\r\n ")
+            size = 1
+        }
+        out.push(one)
+        size += one.len()
+    }
+    out
+}
+
+priv fn escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n")
+}
+
+pub fn calendar(c: cms.Ctx, list: Vec<Event>) -> str {
+    let host = c.req.origin.split("/")[2].clone()
+    let lines: Vec<str> = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//community-cms//EN", "X-WR-CALNAME:${escape(c.setting("site.name"))}"]
+    for e in list {
+        lines.push("BEGIN:VEVENT")
+        lines.push("UID:event-${e.id}@$host")
+        lines.push("DTSTAMP:${kit.stamp(c.now)}")
+        lines.push("DTSTART:${kit.stamp(e.starts_at)}")
+        lines.push("DTEND:${kit.stamp(e.ends_at ?? e.starts_at + kit.HOUR)}")
+        lines.push("SUMMARY:${escape(e.title)}")
+        if !e.location.is_empty() { lines.push("LOCATION:${escape(e.location)}") }
+        lines.push("URL:${c.req.origin}/events/${e.id}")
+        lines.push("STATUS:${if e.status == "cancelled" { "CANCELLED" } else { "CONFIRMED" }}")
+        lines.push("END:VEVENT")
+    }
+    lines.push("END:VCALENDAR")
+    let out = ""
+    for line in lines { out.push("${fold(line)}\r\n") }
+    out
+}

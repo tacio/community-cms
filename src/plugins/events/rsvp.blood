@@ -1,0 +1,133 @@
+/// Responses to events: seats, the waitlist, and who gets the next free seat.
+namespace events
+
+@derive(std.Json)
+pub struct Event {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub location: str = ""
+    pub starts_at: i64 = 0
+    pub ends_at: Option<i64> = .None
+    /// Seats. None means no limit.
+    pub capacity: Option<i64> = .None
+    pub max_party: i64 = 1
+    pub deadline: Option<i64> = .None
+    /// Who can respond: "members", "anyone" or "off".
+    pub rsvp: str = "members"
+    pub members_only: i64 = 0
+    /// "draft", "published" or "cancelled".
+    pub status: str = "published"
+    pub seats_taken: i64 = 0
+    /// The visitor's own response, in lists.
+    pub mine: Option<str> = .None
+}
+@derive(std.Json)
+pub struct Rsvp {
+    pub id: i64 = 0
+    pub event_id: i64 = 0
+    pub user_id: Option<i64> = .None
+    pub name: Option<str> = .None
+    pub email: Option<str> = .None
+    /// "going", "maybe", "declined" or "waitlist".
+    pub status: str = ""
+    pub party: i64 = 1
+    pub note: str = ""
+    pub checked_in_at: Option<i64> = .None
+}
+@derive(std.Json)
+priv struct Status { status: str }
+
+/// What someone answers in the form.
+pub struct Answer { pub status: str, pub party: i64, pub note: str }
+
+pub const SELECT: str = "SELECT e.*, (SELECT COALESCE(SUM(party), 0) FROM rsvps r WHERE r.event_id = e.id AND r.status = 'going') AS seats_taken FROM events e"
+
+pub fn Event.closes_at(e: Event) -> i64 { e.deadline ?? e.starts_at }
+pub fn Event.is_open(e: Event, now: i64) -> bool { e.rsvp != "off" && e.status == "published" && e.closes_at() > now }
+
+/// SQL that is true when `party` more people fit, not counting the response `self`.
+priv fn fits(event: str, self_id: str, party: str) -> str {
+    """
+    ((SELECT capacity FROM events WHERE id = $event) IS NULL OR
+      (SELECT COALESCE(SUM(party), 0) FROM rsvps WHERE event_id = $event AND status = 'going' AND id != $self_id) + $party
+      <= (SELECT capacity FROM events WHERE id = $event))
+    """
+}
+
+// Seats are counted inside the same SQL statement that saves the response, so two people cannot take
+// the last seat.
+
+priv fn insert(c: cms.Ctx, e: Event, user: Option<i64>, name: str, email: Option<str>, token_hash: Option<str>, a: Answer) -> str needs { cms.Host } fails { cms.Stop } {
+    let row: Option<Status> = db.sql("""
+        INSERT INTO rsvps (event_id, user_id, name, email, token_hash, status, party, note, created_at, queued_at)
+        SELECT ?1, ?2, ?3, ?4, ?5, CASE WHEN ?6 = 'going' AND NOT ${fits("?1", "0", "?7")} THEN 'waitlist' ELSE ?6 END, ?7, ?8, ?9, ?9
+        WHERE true ON CONFLICT DO NOTHING RETURNING status
+        """).int(e.id).opt_int(user).text(name).opt_text(email).opt_text(token_hash).text(a.status).int(a.party).text(a.note).int(c.now).first()?
+    let .Some(saved) = row else {
+        fail .User("We already have a response from this email. Use the link you got when you responded, or talk to the organizers.")
+    }
+    saved.status.clone()
+}
+
+/// Saves the answer of someone with an account. Answers the final status.
+pub fn respond(c: cms.Ctx, e: Event, user: i64, a: Answer) -> str needs { cms.Host } fails { cms.Stop } {
+    let mine = db.sql("SELECT id FROM rsvps WHERE event_id = ? AND user_id = ?").int(e.id).int(user).ids()?
+    if mine.len() > 0 { return change(c, e, mine[0], a)? }
+    insert(c, e, .Some(user), "", .None, .None, a)?
+}
+
+/// Saves the answer of someone without an account, who can change it later with `token`.
+pub fn respond_as_guest(c: cms.Ctx, e: Event, name: str, email: str, token: str, a: Answer) -> str needs { cms.Host } fails { cms.Stop } {
+    insert(c, e, .None, name, .Some(email.clone()), .Some(cms.sha256(token)), a)?
+}
+
+/// Changes a response. Someone who already has a seat never loses it by asking for more seats than there are.
+pub fn change(c: cms.Ctx, e: Event, id: i64, a: Answer) -> str needs { cms.Host } fails { cms.Stop } {
+    let fit = fits("?6", "?1", "?3")
+    let row: Option<Status> = db.sql("""
+        UPDATE rsvps SET
+          queued_at = CASE WHEN status = 'waitlist' THEN queued_at ELSE ?5 END,
+          status = CASE WHEN ?2 = 'going' AND NOT $fit THEN 'waitlist' ELSE ?2 END,
+          party = ?3, note = ?4
+        WHERE id = ?1 AND NOT (status = 'going' AND ?2 = 'going' AND NOT $fit)
+        RETURNING status
+        """).int(id).text(a.status).int(a.party).text(a.note).int(c.now).int(e.id).first()?
+    let .Some(saved) = row else { fail .User("There are not enough seats left for that many people. Your earlier response is unchanged.") }
+    promote(c, e.id)?
+    saved.status.clone()
+}
+
+/// Gives free seats to the waitlist, in order of arrival, and tells those who got one.
+pub fn promote(c: cms.Ctx, id: i64) needs { cms.Host } fails { cms.Stop } {
+    let row: Option<Event> = db.sql("SELECT * FROM events WHERE id = ? AND status = 'published' AND starts_at > ?").int(id).int(c.now).first()?
+    let .Some(e) = row else { return }
+    let queue = db.sql("SELECT id FROM rsvps WHERE event_id = ? AND status = 'waitlist' ORDER BY queued_at, id LIMIT 50").int(id).ids()?
+    if queue.len() == 0 { return }
+    let sql = "UPDATE rsvps SET status = 'going' WHERE id = ?1 AND status = 'waitlist' AND ${fits("?2", "?1", "rsvps.party")} RETURNING *"
+    let done = db.batch(queue.map { r => db.sql(sql).int(r).int(id) })?
+    let lucky: Vec<Rsvp> = []
+    for i in 0..queue.len() {
+        let got: Option<Rsvp> = done.first(i)?
+        if move got is .Some(r) { lucky.push(r) }
+    }
+    tell(c, e, lucky, "You have a seat at “{title}”", [])?
+}
+
+/// Sends a notice about an event: to accounts as notifications, and to guests by email.
+pub fn tell(c: cms.Ctx, e: Event, people: Vec<Rsvp>, text: str, extra: Vec<(str, str)>) needs { cms.Host } fails { cms.Stop } {
+    let url = "/events/${e.id}"
+    let vars: Vec<(str, str)> = [("title", e.title.clone())]
+    vars.append_cloned(extra)
+    let accounts: Vec<i64> = []
+    let mails: Vec<cms.Mail> = []
+    let subject = c.tv(text, vars)
+    for p in people {
+        if p.user_id is .Some(id) { accounts.push(id) }
+        else if p.email is .Some(to) {
+            mails.push(cms.Mail { to: to.clone(), subject: subject.clone(), text: "$subject\n${e.location}\n\n${c.req.origin}$url" })
+        }
+    }
+    c.notify(accounts, cms.Notice { text: text.clone(), vars, url, email: true })?
+    c.send(mails)
+}

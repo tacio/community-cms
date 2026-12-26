@@ -1,7 +1,9 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "community-cms",
-  "main": "src/index.ts",
+  "main": "worker/index.js",
+  // Compiles the Blood code in src/ to build/cms.wasm, which worker/index.js runs.
+  "build": { "command": "node scripts/build.js", "watch_dir": "src" },
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "assets": { "directory": "./public" },

@@ -134,7 +134,7 @@ test("polls: one vote each, results after voting", async () => {
 test("pages keep earlier versions and their address", async () => {
   assert.equal((await admin.post("/admin/pages/new", { title: "Sobre nós", body: "one", published: 1, in_menu: 1 })).location, "/pages/sobre-nos");
   assert.equal((await admin.post("/admin/pages/1", { title: "Quem somos", body: "two", published: 1, in_menu: 1 })).location, "/pages/sobre-nos");
-  assert.match((await admin.get("/admin/pages/1?version=1")).text, />one<\/textarea>/);
+  assert.match((await admin.get("/admin/pages/1?version=1")).text, />\n?one<\/textarea>/);
   assert.match((await ana.get("/")).text, /href="\/pages\/sobre-nos"/);
 });
 

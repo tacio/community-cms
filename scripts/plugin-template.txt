@@ -1,50 +1,65 @@
-import { Action, Empty, Field, Heading, audit, definePlugin, must, page, readForm } from "../plugin-api.ts";
+/// Say in one sentence what this is for.
+namespace __id__
 
-interface Item { id: number; title: string }
+@derive(std.Json)
+priv struct Item { id: i64, title: str }
 
-export default definePlugin({
-  id: "__id__",
-  name: "__Name__",
-  description: "Say in one sentence what this is for.",
-  permissions: [{ key: "__id__.manage", label: "Add and remove items in __Name__", roles: ["editor"] }],
-  migrations: [{
-    id: "001",
-    sql: [`CREATE TABLE __id___items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, created_at INTEGER NOT NULL)`],
-  }],
-  nav: [{ href: "/__id__", label: "__Name__" }],
+pub layer __Name__: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "__id__"
+            name: "__Name__"
+            description: "Say in one sentence what this is for."
+            permissions: [cms.Permission { key: "__id__.manage", label: "Add and remove items in __Name__", roles: ["editor"] }]
+            nav: [cms.NavItem { href: "/__id__", label: "__Name__" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                "CREATE TABLE __id___items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, created_at INTEGER NOT NULL)",
+            ] }]
+        }
+    }
 
-  routes(app) {
-    app.get("/", async (c) => {
-      const ctx = c.var.ctx, manager = ctx.can("__id__.manage");
-      const { results } = await ctx.db.prepare("SELECT id, title FROM __id___items ORDER BY id DESC LIMIT 100").all<Item>();
-      return page(c, { title: ctx.t("__Name__") }, (
-        <div class="narrow">
-          <Heading title={ctx.t("__Name__")} />
-          {!results.length && <Empty>{ctx.t("There is nothing here yet.")}</Empty>}
-          <ul class="list">
-            {results.map((item) => (
-              <li><span>{item.title}</span>{manager && <Action action={`/__id__/${item.id}/delete`} label={ctx.t("Delete")} kind="link" />}</li>
-            ))}
-          </ul>
-          {manager && <form method="post" class="stack"><Field label={ctx.t("Title")} name="title" required /><button>{ctx.t("Save")}</button></form>}
-        </div>
-      ));
-    });
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
 
-    app.post("/", async (c) => {
-      const ctx = c.var.ctx;
-      must(ctx, "__id__.manage");
-      const title = (await readForm(c)).str("title", { required: true });
-      await ctx.db.prepare("INSERT INTO __id___items (title, created_at) VALUES (?, ?)").bind(title, Date.now()).run();
-      await audit(ctx, "__id__.add", title);
-      return c.redirect("/__id__", 303);
-    });
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if c.on("GET", "/") {
+            let manager = c.can("__id__.manage")
+            let rows: Vec<Item> = db.sql("SELECT * FROM __id___items ORDER BY id DESC LIMIT 100").all()?
+            let title = c.t("__Name__")
+            let list = rows.map { item =>
+                let delete = ui.when(manager, ui.action("/__id__/${item.id}/delete", c.t("Delete"), kind: "link"))
+                markup"<li><span>${item.title}</span>$delete</li>"
+            }
+            let add = ui.when(manager, markup"<form method='post' class='stack'>${ui.field(c.t("Title"), "title", required: true)}<button>${c.t("Save")}</button></form>")
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title)}
+                ${ui.when(rows.len() == 0, ui.empty(c.t("There is nothing here yet.")))}
+                <ul class="list">$list</ul>
+                $add
+                </div>
+                """)?
+        }
+        if c.on("POST", "/") {
+            c.must("__id__.manage")?
+            let title = c.form().text("title", required: true)?
+            let _ = db.sql("INSERT INTO __id___items (title, created_at) VALUES (?, ?)").text(title).int(c.now).run()?
+            c.audit("__id__.add", title)?
+            return c.go("/__id__")
+        }
+        if c.on("POST", "/{id}/delete") {
+            c.must("__id__.manage")?
+            let _ = db.sql("DELETE FROM __id___items WHERE id = ?").int(c.id()).run()?
+            return c.go("/__id__")
+        }
+        fail .NotFound
+    }
+}
 
-    app.post("/:id{[0-9]+}/delete", async (c) => {
-      const ctx = c.var.ctx;
-      must(ctx, "__id__.manage");
-      await ctx.db.prepare("DELETE FROM __id___items WHERE id = ?").bind(c.req.param("id")).run();
-      return c.redirect("/__id__", 303);
-    });
-  },
-});
+/// Texts in Brazilian Portuguese: English, translation.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("__Name__", "__Name__"),
+        ("Say in one sentence what this is for.", "Diga em uma frase para que serve."),
+        ("Add and remove items in __Name__", "Adicionar e remover itens em __Name__"),
+    ]
+}

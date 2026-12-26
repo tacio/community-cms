@@ -1,0 +1,156 @@
+/// Documents and links in folders.
+namespace library
+
+@derive(std.Json)
+priv struct Item {
+    id: i64
+    title: str
+    description: str
+    folder: str
+    url: str
+    file_id: Option<str>
+    members_only: i64
+    created_at: i64
+}
+@derive(std.Json)
+priv struct Upload { id: str }
+
+/// The id inside "/files/<id>/<name>", as the upload button writes it.
+priv fn uploaded_id(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 4 && parts[0].is_empty() && parts[1] == "files" && kit.is_hex(parts[2], 24) && kit.safe_path(path) == path { parts[2].clone() } else { "" }
+}
+
+priv fn folder_section(c: cms.Ctx, folder: str, items: Vec<Item>) -> html.Html needs { cms.Host } {
+    let list = items.map { i =>
+        let badge = ui.when(i.members_only == 1, ui.badge(c.t("Members")))
+        let about = if i.description.is_empty() { "" } else { "${i.description} · " }
+        let delete = ui.when(c.can("library.manage"), ui.action("/library/${i.id}/delete", c.t("Delete"), kind: "link", confirm: c.t("Delete this document?")))
+        markup"<li><div><a href='${i.url}' rel='noopener'>${i.title}</a> $badge<br><span class='meta'>$about${ui.date(c, i.created_at)}</span></div>$delete</li>"
+    }
+    markup"<section><h2>${if folder.is_empty() { c.t("General") } else { folder.clone() }}</h2><ul class='list'>$list</ul></section>"
+}
+
+pub layer Library: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "library"
+            name: "Library"
+            description: "Documents and links in folders, such as minutes, statutes and forms."
+            permissions: [cms.Permission { key: "library.manage", label: "Add and remove documents", roles: ["editor"] }]
+            nav: [cms.NavItem { href: "/library", label: "Library" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE library_items (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL, folder TEXT NOT NULL,
+                  url TEXT NOT NULL, file_id TEXT, members_only INTEGER NOT NULL, created_at INTEGER NOT NULL
+                )
+                """,
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        let manager = c.can("library.manage")
+        if c.on("GET", "/") {
+            let rows: Vec<Item> = db.sql("SELECT * FROM library_items WHERE members_only <= ? ORDER BY folder COLLATE NOCASE, folder, created_at DESC LIMIT 1000")
+                .flag(c.logged_in()).all()?
+            let title = c.t("Library")
+            let nothing = ui.when(rows.len() == 0, ui.empty(c.t("No documents yet.")))
+            // The rows come sorted by folder, so each folder is a run of rows.
+            let sections: Vec<html.Html> = []
+            let items: Vec<Item> = []
+            for row in rows {
+                if items.len() > 0 && items[0].folder != row.folder {
+                    sections.push(folder_section(c, items[0].folder, items))
+                    items = []
+                }
+                items.push(row.clone())
+            }
+            if items.len() > 0 { sections.push(folder_section(c, items[0].folder, items)) }
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title, actions: ui.when(manager, ui.link_button("/library/new", c.t("Add document"))))}
+                $nothing
+                $sections
+                </div>
+                """)?
+        }
+        if c.on("GET", "/new") {
+            c.must("library.manage")?
+            let folders = db.sql("SELECT DISTINCT folder AS name FROM library_items WHERE folder != '' ORDER BY folder").names()?
+            let title = c.t("Add document")
+            let upload = ui.when(c.can("files.upload"), markup"""
+                <label class="field" data-file-field data-error="${c.t("Upload failed")}"><span class="label">${c.t("File")}</span><input type="file"><input type="hidden" name="file"></label>
+                """)
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title)}
+                <form method="post" class="stack">
+                ${ui.field(c.t("Title"), "title", required: true)}
+                ${ui.field(c.t("Description"), "description")}
+                ${ui.field(c.t("Folder"), "folder", max: 80, suggest: folders)}
+                ${ui.audience(c, 0)}
+                $upload
+                ${ui.field(c.t("Or a link"), "url", kind: "url", placeholder: "https://", help: c.t("Good for large files kept in Google Drive or similar."))}
+                <button>$title</button>
+                </form>
+                </div>
+                """)?
+        }
+        if c.on("POST", "/new") {
+            c.must("library.manage")?
+            let f = c.form()
+            let title = f.text("title", required: true)?
+            let description = f.text("description")?
+            let folder = f.text("folder", max: 80)?
+            let members_only = f.on("members_only")
+            let link = f.web_address("url")?
+            let path = f.text("file", max: 600)?
+            let upload = uploaded_id(path)
+            let file: Option<str> = .None
+            if !upload.is_empty() {
+                // Only files this person just uploaded, so nobody can attach (and later delete) someone else's.
+                let mine: Upload = db.sql("UPDATE files SET members_only = ? WHERE id = ? AND user_id = ? RETURNING id")
+                    .flag(members_only).text(upload).int(c.user_id()).found()?
+                file = .Some(mine.id.clone())
+                link = path
+            } else if link.is_empty() {
+                fail .User("Choose a file or enter a link.")
+            }
+            let _ = db.sql("INSERT INTO library_items (title, description, folder, url, file_id, members_only, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                .text(title).text(description).text(folder).text(link).opt_text(file).flag(members_only).int(c.now).run()?
+            c.audit("library.add", title)?
+            return c.go("/library")
+        }
+        if c.on("POST", "/{id}/delete") {
+            c.must("library.manage")?
+            let item: Item = db.sql("DELETE FROM library_items WHERE id = ? RETURNING *").int(c.id()).found()?
+            if item.file_id is .Some(id) { cms.delete_file(id)? }
+            c.audit("library.delete", item.title)?
+            return c.go("/library")
+        }
+        fail .NotFound
+    }
+
+    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Item> = db.sql("SELECT * FROM library_items WHERE members_only <= ?1 AND (instr(lower(title), lower(?2)) OR instr(lower(description), lower(?2))) LIMIT 10")
+            .flag(c.logged_in()).text(query).all()?
+        rows.map { i => cms.Hit { title: i.title.clone(), url: i.url.clone(), kind: "Document", excerpt: i.description.clone() } }
+    }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("Library", "Biblioteca"), ("Document", "Documento"),
+        ("Documents and links in folders, such as minutes, statutes and forms.", "Documentos e links em pastas, como atas, estatutos e formulários."),
+        ("Add and remove documents", "Adicionar e remover documentos"), ("Add document", "Adicionar documento"),
+        ("No documents yet.", "Nenhum documento ainda."), ("General", "Geral"), ("Delete this document?", "Excluir este documento?"),
+        ("Folder", "Pasta"), ("File", "Arquivo"), ("Or a link", "Ou um link"),
+        ("Good for large files kept in Google Drive or similar.", "Bom para arquivos grandes guardados no Google Drive ou similar."),
+        ("Choose a file or enter a link.", "Escolha um arquivo ou informe um link."),
+    ]
+}

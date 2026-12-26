@@ -33,6 +33,15 @@ test("every admin page and plugin page opens", async () => {
   }
 });
 
+test("pages for people without an account have their forms", async () => {
+  const fresh = await startSite();
+  assert.match((await fresh.visitor().get("/setup")).text, /<form[^>]* data-password="new"/);
+  await fresh.stop();
+  const v = site.visitor();
+  for (const path of ["/login", "/register", "/contact"]) assert.match((await v.get(path)).text, /<form method="post"[^>]*>[\s\S]*name="email"[\s\S]*<\/form>/, path);
+  assert.match((await v.get("/login")).text, /<input type="password"/);
+});
+
 test("log in, wrong password, log out, open redirects", async () => {
   const v = site.visitor();
   assert.equal((await v.login("ada@example.com", "nope")).status, 422);

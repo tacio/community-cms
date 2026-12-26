@@ -1,0 +1,45 @@
+namespace kit
+
+test "addresses made from titles" {
+    assert slugify("Olá, você!") == "ola-voce"
+    assert slugify("Sobre nós") == "sobre-nos"
+    assert slugify("  A × B  ") == "a-b"
+    assert slugify("日本") == "item"
+    assert slugify("Straße Œuvre") == "strasse-oeuvre"
+}
+
+test "only paths on this site are followed" {
+    assert safe_path("/events/1?x=2") == "/events/1?x=2"
+    for bad in ["//evil.example", "/\\evil.example", "https://evil.example", "", "javascript:x", "/a b"] {
+        assert safe_path(bad) == "/"
+    }
+}
+
+test "web and email addresses" {
+    assert is_web_address("https://example.com/a?b=c")
+    assert !is_web_address("javascript:alert(1)") && !is_web_address("https://") && !is_web_address("https:///x") && !is_web_address("https://a b")
+    assert is_email("ana@example.com") && is_email("a.b+c@x.example.org")
+    assert !is_email("ana@example") && !is_email("a@b@c.d") && !is_email("@x.y") && !is_email("a b@x.y") && !is_email("a@.com") && !is_email("a@x.")
+}
+
+test "spreadsheet cells cannot be formulas" {
+    assert csv_row(["=1+1", "a,b", "say \"hi\"", "ok"]) == "'=1+1,\"a,b\",\"say \"\"hi\"\"\",ok\r\n"
+}
+
+test "dates" {
+    assert wall_ms("2030-05-01T22:30") == .Some(1_903_905_000_000)
+    assert iso(1_903_905_000_000) == "2030-05-01T22:30:00Z"
+    assert stamp(1_903_905_000_000) == "20300501T223000Z"
+    assert rfc822(1_903_905_000_000) == "Wed, 01 May 2030 22:30:00 GMT"
+    for bad in ["", "2030-13-01T10:00", "2030-02-30T10:00", "9999-01-01T00:00", "hello there, you", "ééééééééééé"] {
+        assert wall_ms(bad) is .None
+    }
+}
+
+test "text is cut between characters" {
+    assert clip("ação", 3) == "açã"
+    assert count_chars("ação") == 4
+    assert is_hex("0af", 3) && !is_hex("0AF", 3) && !is_hex("0af", 4)
+    assert same_digest("ab", "ab") && !same_digest("ab", "ac") && !same_digest("ab", "abc")
+    assert is_digits("042") && !is_digits("") && !is_digits("4x") && !is_digits("-4")
+}

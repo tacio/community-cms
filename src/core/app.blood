@@ -1,0 +1,228 @@
+/// Where a request comes in and an answer goes out.
+namespace cms
+
+/// Reachable without logging in, even on a members-only site.
+priv fn is_open(path: str) -> bool {
+    if kit.has(["/login", "/login/salt", "/logout", "/setup", "/register", "/forgot", "/theme.css"], path) { return true }
+    path.starts_with("/verify/") || path.starts_with("/invite/") || path.starts_with("/reset/")
+}
+
+/// Forms posted from other sites are refused.
+priv fn is_cross_site(req: Request) -> bool {
+    if req.method == "GET" { return false }
+    if req.from_origin.is_empty() { req.fetch_site != "same-origin" } else { req.from_origin != req.origin }
+}
+
+priv fn home(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
+    // A new site has no address saved yet, so this check costs nothing later on.
+    if c.setting("site.url").is_empty() && !is_claimed()? { return c.go("/setup") }
+    let blocks = ask(mut c, .Home)?
+    let intro = c.setting("site.intro")
+    let tagline = c.setting("site.tagline")
+    let main = ui.when(blocks.main.len() > 0, markup"<div class='col'>${blocks.main}</div>")
+    let aside = ui.when(blocks.aside.len() > 0, markup"<div class='col'>${blocks.aside}</div>")
+    let both = !main.is_empty() && !aside.is_empty()
+    ui.page(mut c, "", markup"""
+        <div class="hero"><h1>${if tagline.is_empty() { c.setting("site.name") } else { tagline }}</h1>${ui.when(!intro.is_empty(), ui.prose(intro))}</div>
+        <div class="${if both { "columns" } else { "" }}">$main$aside</div>
+        ${ui.when(main.is_empty() && aside.is_empty(), ui.empty(c.t("There is nothing here yet.")))}
+        """)?
+}
+
+priv fn search(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
+    let q = kit.clip(c.query("q"), 80)
+    let hits: Vec<Hit> = if kit.count_chars(q) < 2 { [] } else { ask(mut c, .Search(q.clone()))?.hits }
+    let title = c.t("Search")
+    let nothing = ui.when(!q.is_empty() && hits.len() == 0, ui.empty(c.tv("Nothing found for “{q}”.", [("q", q.clone())])))
+    let list = hits.map { h =>
+        let text = ui.when(!h.excerpt.is_empty(), markup"<p class='excerpt'>${h.excerpt}</p>")
+        markup"<li><div><a href='${h.url}'>${h.title}</a> <span class='meta'>${c.t(h.kind)}</span>$text</div></li>"
+    }
+    ui.page(mut c, title, markup"""
+        <div class="narrow">
+        ${ui.heading(title)}
+        <form method="get" class="filters" role="search"><input type="search" name="q" value="$q" minlength="2" required aria-label="$title"><button>$title</button></form>
+        $nothing
+        <ul class="list">$list</ul>
+        </div>
+        """)?
+}
+
+/// How bright a color looks, from 0 to 1, by the WCAG formula.
+priv fn brightness(color: str) -> f64 {
+    let parts = std.text.from_hex(color[1..].clone()) ?? []
+    if parts.len() != 3 { return 0.0 }
+    let weights: [f64; 3] = [0.2126, 0.7152, 0.0722]
+    let sum: f64 = 0.0
+    for i in 0..3u64 {
+        let v = parts[i].to_f64() / 255.0
+        let light = if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+        sum += weights[i] * light
+    }
+    sum
+}
+
+priv fn theme(mut c: Ctx) -> Reply {
+    let saved = c.setting("site.color")
+    // Checked again here, because this text goes into a style sheet.
+    let color = if saved.len() == 7 && saved.starts_with("#") && kit.is_hex(saved[1..].lower(), 6) { saved } else { "#1f5fae" }
+    // Dark or light text on the main color, whichever reads better.
+    let on = if brightness(color) > 0.3 { "#111" } else { "#fff" }
+    c.header("cache-control", "public, max-age=86400")
+    text_reply("text/css; charset=utf-8", ":root{--accent:$color;--on-accent:$on}")
+}
+
+priv fn core_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    if c.on("GET", "/") { return .Some(home(mut c)?) }
+    if c.on("GET", "/search") { return .Some(search(mut c)?) }
+    if c.on("GET", "/theme.css") { return .Some(theme(mut c)) }
+    if c.on("POST", "/preview") {
+        let _ = c.must_login()?
+        return .Some(Reply { body: kit.markdown(c.form().body("text")?).into_str() })
+    }
+    let auth = auth_routes(mut c)?
+    if auth is .Some(_) { return auth }
+    let account = account_routes(mut c)?
+    if account is .Some(_) { return account }
+    file_routes(mut c)?
+}
+
+/// Hands the request to the plugin whose address it is: /<id>/… or /admin/<id>/….
+priv fn plugin_routes(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
+    let admin = c.req.path.starts_with("/admin/")
+    let prefix = if admin { "/admin/" } else { "/" }
+    let after = c.req.path[prefix.len()..].clone()
+    let end = std.text.find(after, "/") ?? after.len()
+    let id = after[0..end].clone()
+    if id.is_empty() { fail .NotFound }
+    c.rest = if end == after.len() { "/" } else { after[end..].clone() }
+    let r = ask(mut c, if admin { .Admin } else { .Routes }, id)?
+    let .Some(reply) = r.reply else { fail .NotFound }
+    reply
+}
+
+priv fn answer(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
+    if c.setting_on("site.private") && !c.logged_in() && !is_open(c.req.path) { fail .Denied }
+    let core = core_routes(mut c)?
+    if core is .Some(reply) { return reply }
+    if c.req.path == "/admin" || c.req.path.starts_with("/admin/") {
+        let admin = admin_routes(mut c)?
+        if admin is .Some(reply) { return reply }
+    }
+    plugin_routes(mut c)?
+}
+
+/// The page, or the JSON, that says why something did not work.
+priv fn explain(mut c: Ctx, why: Stop) -> Reply needs { Host } fails { Stop } {
+    // Nothing that a page half did to its answer may leak into this one.
+    c.headers = []
+    let json = c.req.accept.contains("application/json")
+    if why is .Denied && !c.logged_in() && !json {
+        let from = if c.req.query.is_empty() { c.req.path.clone() } else { "${c.req.path}?${c.req.query}" }
+        return c.go("/login?next=${kit.url_part(if c.req.method == "GET" { from } else { "/" })}")
+    }
+    let (status, title, text): (u64, str, str) = match why {
+        .Denied => (403, "No access", "Your account does not have permission to do this."),
+        .NotFound => (404, "Not found", "This page does not exist, or it was removed."),
+        .User(message) => (422, "That did not work", message.clone()),
+        .Broken(detail) => {
+            log("${c.req.method} ${c.req.path}: $detail")
+            (500, "Something went wrong", "It is not your fault. Please try again in a moment.")
+        }
+    }
+    if json { return Reply { status, kind: "application/json", body: "{\"error\":${std.json.encode(c.t(text))}}" } }
+    let back = if status == 422 { markup"<a href='${c.req.path}' data-back>${c.t("Go back and try again")}</a>" } else {
+        markup"<a href='/'>${c.t("Go to the home page")}</a>"
+    }
+    let heading = c.t(title)
+    ui.page(mut c, heading, markup"<div class='narrow'>${ui.heading(heading)}<p>${c.t(text)}</p><p>$back</p></div>", status: status)?
+}
+
+priv fn send_reply(reply: Reply, headers: Vec<(str, str)>, secure: bool) needs { Host } {
+    let list: Vec<(str, str)> = [
+        ("content-type", reply.kind.clone()), ("x-content-type-options", "nosniff"), ("referrer-policy", "same-origin"), ("x-frame-options", "DENY"),
+    ]
+    if secure { list.push(("strict-transport-security", "max-age=31536000")) }
+    if !headers.any({ h => h.0 == "cache-control" }) { list.push(("cache-control", "private, no-store")) }
+    if !headers.any({ h => h.0 == "content-security-policy" }) {
+        list.push(("content-security-policy", "default-src 'self'; img-src 'self' https: data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"))
+    }
+    list.append_cloned(headers)
+    let head = "{\"status\":${reply.status},\"file\":${std.json.encode(reply.file)},\"storage\":${std.json.encode(reply.storage)},\"headers\":["
+    for i in 0..list.len() {
+        if i > 0 { head.push(",") }
+        head.push("[${std.json.encode(list[i].0)},${std.json.encode(list[i].1)}]")
+    }
+    head.push("]}")
+    Host.respond(head, reply.body)
+}
+
+priv const DOWN: str = "The site is not available right now. Please try again in a few minutes."
+
+priv fn plain(status: u64, text: str) -> Reply { Reply { status, kind: "text/plain; charset=utf-8", body: text.clone() } }
+
+priv fn serve(head: [u8], body: [u8]) needs { Host } {
+    let parsed = try std.json.decode_bytes<Request>(head)
+    let req: Request = match move parsed {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            log("The request could not be read: ${e.format()}")
+            send_reply(plain(500, DOWN), [], false)
+            return
+        }
+    }
+    let secure = req.origin.starts_with("https:")
+    if is_cross_site(req) {
+        send_reply(plain(403, "Cross-site request refused"), [], secure)
+        return
+    }
+    try {
+        let c = start(move req, std.text.from_utf8_lossy(body))?
+        let reply = try { answer(mut c)? } catch { why => explain(mut c, why)? }
+        send_reply(reply, c.headers, secure)
+    } catch {
+        Stop.Broken(detail) => {
+            log(detail)
+            send_reply(plain(500, DOWN), [], secure)
+        }
+        _ => send_reply(plain(500, DOWN), [], secure)
+    }
+}
+
+/// Hourly work: tidies up, then lets each plugin do its own.
+priv fn tidy(head: [u8]) needs { Host } {
+    try {
+        let req = std.json.decode_bytes<Request>(head)?
+        let c = start(move req, "", true)?
+        let now = c.now
+        let _ = db.batch([
+            db.sql("DELETE FROM sessions WHERE expires_at < ?").int(now),
+            db.sql("DELETE FROM tokens WHERE expires_at < ?").int(now),
+            db.sql("DELETE FROM rate_limits WHERE reset_at < ?").int(now),
+            db.sql("DELETE FROM users WHERE status = 'unverified' AND created_at < ?").int(now - 7 * kit.DAY),
+            db.sql("DELETE FROM notifications WHERE created_at < ?").int(now - 180 * kit.DAY),
+            db.sql("DELETE FROM audit_log WHERE created_at < ?").int(now - 365 * kit.DAY),
+        ])?
+        let _ = ask(mut c, .Scheduled)?
+    } catch {
+        std.json.Bad { .. } => log("The hourly work could not start")
+        Stop.Broken(detail) => log("The hourly work failed: $detail")
+        _ => log("The hourly work stopped early")
+    }
+}
+
+@export("cms_handle")
+pub fn handle(head: [u8], body: [u8]) { provide { Host } { serve(head, body) } }
+
+@export("cms_scheduled")
+pub fn scheduled(head: [u8]) { provide { Host } { tidy(head) } }
+
+/// Keeps the exports above in the build.
+@export("cms_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 1 {
+        handle(b"", b"")
+        scheduled(b"")
+    }
+    flag
+}

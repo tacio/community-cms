@@ -1,37 +1,40 @@
 // Lists every text shown on the site that has no translation, for each language.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { build } from "esbuild";
 
-const out = await build({ entryPoints: ["src/core/registry.ts"], bundle: true, write: false, format: "esm", platform: "node", jsx: "automatic", jsxImportSource: "hono/jsx" });
-const { dictionaries, plugins, corePermissions, coreSettings, LOCALES } = await import("data:text/javascript;base64," + Buffer.from(out.outputFiles[0].contents).toString("base64"));
+const files = readdirSync("src", { recursive: true }).filter((f) => f.endsWith(".blood") && !f.endsWith("_tests.blood"));
+const string = String.raw`"((?:[^"\\$\n]|\\.)+)"`;
+const all = (source, pattern) => [...source.matchAll(new RegExp(pattern, "g"))].flatMap((m) => m.slice(1)).filter(Boolean).map((s) => s.replace(/\\(["\\])/g, "$1"));
 
-const used = new Set();
-const files = readdirSync("src", { recursive: true }).filter((f) => /\.tsx?$/.test(f) && !/i18n|locales/.test(f));
+// Every function whose name is a language, such as pt_br(), is a dictionary of (English, translated) pairs.
+const used = new Set(), dictionaries = new Map();
+let code = "";
 for (const file of files) {
-  const source = readFileSync(join("src", file), "utf8").replace(/^  locales: \{[\s\S]*?^  \},/m, "");
-  const string = String.raw`"((?:[^"\\]|\\.)+)"`;
+  const source = readFileSync(join("src", file), "utf8").replace(/^ *\/\/.*$/gm, "").replace(/^(?:priv |pub )?fn ([a-z]{2}(?:_[a-z]{2})?)\(\) -> Vec<\(str, str\)> \{[\s\S]*?^\}/gm, (body, locale) => {
+    const words = dictionaries.get(locale) ?? dictionaries.set(locale, new Set()).get(locale);
+    all(body, String.raw`\(${string}, "(?:[^"\\]|\\.)*"\)`).forEach((s) => words.add(s));
+    return "";
+  });
+  code += source;
   for (const pattern of [
-    String.raw`\bt\(${string}`, String.raw`(?:UserError|notify\([^{]*\{ text:)\(?\s*${string}`, String.raw`\btext(?: =|:) ${string}`, String.raw`show\(\d+, ${string}, ${string}`,
-    String.raw`\btn\(\s*${string},\s*${string}`, String.raw`\b(?:label|kind|name): ${string}`,
-  ]) for (const m of source.matchAll(new RegExp(pattern, "g"))) m.slice(1).forEach((s) => used.add(JSON.parse(`"${s}"`)));
-  // Texts chosen by a condition inside t(…), and the maps of labels.
-  for (const m of source.matchAll(/(?:const (?:answers|statusLabel) = \{|ctx\.t\(\{|\[)("?[\s\S]*?)(?:\} as const|\}\[|\}|\]\.map\(\((?:w|h)\))/g)) {
-    if (/^\s*(going|active|pending|"Bold"|"Name")/.test(m[1])) for (const s of m[1].matchAll(/"([A-Z][^"]*)"/g)) used.add(s[1]);
-  }
+    String.raw`\.tv?\(${string}`, String.raw`\.tn\(${string}, ${string}`, String.raw`\.User\(${string}\)`, String.raw`\b(?:text|label|kind|name|description|help): ${string}`,
+    String.raw`\btell\([^"\n]*${string}`, String.raw`\bTOO_MANY: str = ${string}`,
+    // Tables of labels, the choices of a setting, error pages, and texts chosen by a condition.
+    String.raw`\("[a-z]+", ${string}(?:, "[a-z]*")?\)`, String.raw`=> \(\d+, ${string}, ${string}\)`, String.raw`=> ${string},`, String.raw`\{ ${string} \}`,
+  ]) all(source, pattern).filter((s) => s !== "button secondary" && /^[A-Z][^A-Z]|^[“{]|^[a-z]+ [a-z]/.test(s)).forEach((s) => used.add(s));
 }
-for (const p of plugins) {
-  [p.name, p.description, ...(p.permissions ?? []).map((x) => x.label)].forEach((s) => used.add(s));
-  for (const s of p.settings ?? []) [s.label, s.help, ...(s.options ?? []).map((o) => o[1])].forEach((x) => x && used.add(x));
-}
-corePermissions.forEach((p) => used.add(p.label));
-for (const s of coreSettings) [s.label, s.help, ...(s.key === "site.locale" ? [] : s.options ?? []).map((o) => o[1])].forEach((x) => x && used.add(x));
-["Administrator", "Can do everything", "Visitor", "Anyone who is not logged in", "Every active account", "Moderator", "Keeps discussions healthy and approves new members", "Editor", "Publishes pages, news, events and polls"].forEach((s) => used.add(s));
+["The value of SETUP_CODE", "English"].forEach((s) => used.delete(s)); // Shown as they are.
+// The editor's buttons, and names that administrators can change but that come with the site.
+["Bold", "Italic", "Heading", "List", "Quote", "Link", "Image", "Preview", "Write", "Uploading…", "Upload failed", "Administrator", "Can do everything", "Visitor",
+  "Anyone who is not logged in", "Every active account", "Moderator", "Keeps discussions healthy and approves new members", "Editor", "Publishes pages, news, events and polls",
+].forEach((s) => used.add(s));
 
-used.delete("new"); // An id, not a text.
-let missing = 0;
-for (const [locale] of LOCALES.filter(([l]) => l !== "en")) {
-  for (const text of [...used].sort()) if (!(text in (dictionaries[locale] ?? {}))) { missing++; console.log(`${locale}: ${JSON.stringify(text)}`); }
+let problems = 0;
+const say = (text) => { problems++; console.log(text); };
+for (const [locale, words] of dictionaries) {
+  for (const text of [...used].sort()) if (!words.has(text)) say(`${locale}: no translation for ${JSON.stringify(text)}`);
+  for (const text of words) if (!code.includes(JSON.stringify(text)) && !code.includes(`'${text}'`)) say(`${locale}: nothing uses ${JSON.stringify(text)}`);
 }
-if (missing) process.exitCode = 1;
+if (!dictionaries.size) say("No dictionary was found in src/.");
+if (problems) process.exitCode = 1;
 else console.log(`All ${used.size} texts are translated.`);

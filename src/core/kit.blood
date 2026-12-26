@@ -1,0 +1,204 @@
+/// Text and number helpers that need nothing from outside.
+namespace kit
+
+pub const MINUTE: i64 = 60_000
+pub const HOUR: i64 = 3_600_000
+pub const DAY: i64 = 86_400_000
+
+priv fn raw(s: str) -> [u8] { s }
+
+pub fn join(parts: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn has(list: [str], x: str) -> bool {
+    for y in list {
+        if y == x { return true }
+    }
+    false
+}
+
+/// The first `n` characters.
+pub fn clip(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for ch in s.chars() {
+        if i == n { break }
+        out.push_char(ch)
+        i += 1
+    }
+    out
+}
+
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for b in raw(s) {
+        if b & 0xC0 != 0x80 { n += 1 }
+    }
+    n
+}
+
+pub fn url_part(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+/// A list of numbers or texts as JSON, for `json_each` in SQL.
+pub fn json_ids(ids: Vec<i64>) -> str { std.json.encode(ids) }
+pub fn json_texts(list: Vec<str>) -> str { std.json.encode(list) }
+
+pub fn is_digits(s: str) -> bool {
+    if s.len() == 0 || s.len() > 15 { return false }
+    for b in raw(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn is_hex(s: str, length: u64) -> bool {
+    if s.len() != length { return false }
+    for b in raw(s) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Compares every byte, so the time taken does not tell how much was right.
+pub fn same_digest(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let x: [u8] = a
+    let y: [u8] = b
+    let diff: u8 = 0
+    for i in 0..x.len() { diff |= x[i] ^ y[i] }
+    diff == 0
+}
+
+/// Accented letters (first, last) and the plain letter behind them, for European languages.
+priv const PLAIN: [(u32, u32, str); 34] = [
+    (0xC0, 0xC5, "a"), (0xE0, 0xE5, "a"), (0x100, 0x105, "a"), (0xC6, 0xC6, "ae"), (0xE6, 0xE6, "ae"),
+    (0xC7, 0xC7, "c"), (0xE7, 0xE7, "c"), (0x106, 0x10D, "c"), (0xD0, 0xD0, "d"), (0xF0, 0xF0, "d"), (0x10E, 0x111, "d"),
+    (0xC8, 0xCB, "e"), (0xE8, 0xEB, "e"), (0x112, 0x11B, "e"), (0x11C, 0x123, "g"),
+    (0xCC, 0xCF, "i"), (0xEC, 0xEF, "i"), (0x128, 0x131, "i"), (0x139, 0x142, "l"),
+    (0xD1, 0xD1, "n"), (0xF1, 0xF1, "n"), (0x143, 0x148, "n"),
+    (0xD2, 0xD8, "o"), (0xF2, 0xF8, "o"), (0x14C, 0x151, "o"), (0x152, 0x153, "oe"),
+    (0x154, 0x159, "r"), (0xDF, 0xDF, "ss"), (0x15A, 0x161, "s"), (0x162, 0x167, "t"),
+    (0xD9, 0xDC, "u"), (0xF9, 0xFC, "u"), (0x168, 0x173, "u"), (0x179, 0x17E, "z"),
+]
+
+priv fn plain(ch: u32) -> str {
+    // The signs × and ÷ sit in the middle of the letters.
+    if ch == 0xD7 || ch == 0xF7 { return "" }
+    for i in 0..PLAIN.len() {
+        if ch >= PLAIN[i].0 && ch <= PLAIN[i].1 { return PLAIN[i].2.clone() }
+    }
+    ""
+}
+
+/// "Olá, você!" becomes "ola-voce".
+pub fn slugify(text: str) -> str {
+    let out = ""
+    let gap = false
+    for ch in text.chars() {
+        // Accents typed as separate characters.
+        if ch >= 0x300 && ch <= 0x36F { continue }
+        let piece = ""
+        if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+            piece.push_char(ch)
+        } else if ch >= 'A' && ch <= 'Z' {
+            piece.push_scalar(ch + 32)
+        } else {
+            piece = plain(ch)
+        }
+        if piece.is_empty() {
+            gap = true
+            continue
+        }
+        if out.len() >= 78 { break }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(piece)
+    }
+    if out.is_empty() { "item" } else { out }
+}
+
+/// Only same-site paths, so a crafted link cannot send people elsewhere after login.
+pub fn safe_path(path: str) -> str {
+    if (try html.Url.parse_local(path)) is .Ok(_) && !path.contains(" ") && !path.contains("\\") { path.clone() } else { "/" }
+}
+
+pub fn is_web_address(url: str) -> bool {
+    let rest: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    if rest == 0 || url.len() == rest { return false }
+    if url[rest..].starts_with("/") { return false }
+    for b in raw(url) {
+        if b <= ' ' || b == '"' || b == '<' || b == '>' || b == '\\' || b == 127 { return false }
+    }
+    true
+}
+
+pub fn is_email(s: str) -> bool {
+    let at: u64 = 0
+    let dots_after = false
+    let seen: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == '<' || b == '>' || b == ',' || b == ';' || b == '"' { return false }
+        if b == '@' {
+            seen += 1
+            at = i
+        }
+        if b == '.' && seen == 1 && i > at + 1 && i + 1 < s.len() { dots_after = true }
+    }
+    seen == 1 && at > 0 && dots_after
+}
+
+// ---------- Spreadsheets ----------
+
+/// One line of a CSV file. Text that a spreadsheet would run as a formula is defused.
+pub fn csv_row(cells: Vec<str>) -> str {
+    let out = ""
+    for i in 0..cells.len() {
+        if i > 0 { out.push(",") }
+        let cell = cells[i].clone()
+        if cell.starts_with("=") || cell.starts_with("+") || cell.starts_with("-") || cell.starts_with("@") || cell.starts_with("\t") || cell.starts_with("\r") {
+            cell = "'$cell"
+        }
+        if cell.contains("\"") || cell.contains(",") || cell.contains("\n") || cell.contains("\r") {
+            cell = "\"${cell.replace("\"", "\"\"")}\""
+        }
+        out.push(cell)
+    }
+    out.push("\r\n")
+    out
+}
+
+// ---------- Dates ----------
+
+pub fn civil(ms: i64) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+/// "2026-05-01T22:30:00Z"
+pub fn iso(ms: i64) -> str { std.time.format_civil(civil(ms), "%FT%TZ") }
+/// "20260501T223000Z", for calendars.
+pub fn stamp(ms: i64) -> str { std.time.format_civil(civil(ms), "%Y%m%dT%H%M%SZ") }
+/// "Fri, 01 May 2026 22:30:00 GMT", for RSS.
+pub fn rfc822(ms: i64) -> str { std.time.format_civil(civil(ms), "%a, %d %b %Y %T GMT") }
+
+/// Reads "2026-05-01T19:30" as if it were UTC. None when it is not a date between 1970 and 2199.
+pub fn wall_ms(text: str) -> Option<i64> {
+    if text.len() < 16 || text.byte(4) != '-' || text.byte(10) != 'T' || text.byte(13) != ':' { return .None }
+    let head: str = std.text.from_utf8_lossy(raw(text)[0..16])
+    let parsed = try std.time.parse_rfc3339("$head:00Z")
+    match parsed {
+        .Ok(t) => {
+            let ms = t.ns / 1_000_000
+            if ms < 0 || ms > 7_258_118_400_000 { .None } else { .Some(ms) }
+        }
+        .Err(_) => .None,
+    }
+}

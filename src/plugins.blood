@@ -1,0 +1,13 @@
+namespace plugins
+
+/// Every plugin in this site. The order here is the order of the menu and of the home page.
+pub fn each(mut c: cms.Ctx, mut r: cms.Round) needs { cms.Host } fails { cms.Stop } {
+    provide { pages.Pages } { cms.visit(mut c, mut r)? }
+    provide { news.News } { cms.visit(mut c, mut r)? }
+    provide { events.Events } { cms.visit(mut c, mut r)? }
+    provide { forum.Forum } { cms.visit(mut c, mut r)? }
+    provide { polls.Polls } { cms.visit(mut c, mut r)? }
+    provide { library.Library } { cms.visit(mut c, mut r)? }
+    provide { members.Members } { cms.visit(mut c, mut r)? }
+    provide { contact.Contact } { cms.visit(mut c, mut r)? }
+}

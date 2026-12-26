@@ -70,6 +70,7 @@ img { max-width: 100%; }
 .panel { background: var(--raised); border-radius: var(--radius); padding: 1.25rem; }
 .empty { color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); padding: 1.5rem; margin-bottom: 1.5rem; }
 .flash { background: var(--raised); border-left: 4px solid var(--accent); padding: 0.75rem 1rem; margin-bottom: 1.5rem; }
+noscript.flash { display: block; }
 .badge { display: inline-block; font-size: 0.8125rem; font-weight: 650; line-height: 1.5; padding: 0 0.5rem; border-radius: 1rem; border: 1px solid currentColor; color: var(--muted); white-space: nowrap; }
 .badge.good { color: var(--good); } .badge.warn { color: var(--warn); } .badge.bad { color: var(--bad); }
 .pager, .after-form { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 1.5rem; margin-top: 1.5rem; }

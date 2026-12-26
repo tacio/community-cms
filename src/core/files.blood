@@ -1,0 +1,113 @@
+/// Uploads. The platform moves the bytes; this decides who may, and under which name and type.
+namespace cms
+
+@derive(std.Json)
+pub struct File {
+    pub id: str
+    pub name: str
+    pub mime: str
+    pub size: i64
+    pub storage: str
+    pub members_only: i64
+    pub created_at: i64
+}
+
+pub fn File.url(f: File) -> str { "/files/${f.id}/${kit.url_part(f.name)}" }
+
+/// Only these are shown in the browser. Everything else is downloaded.
+priv const INLINE: [str; 5] = ["image/png", "image/jpeg", "image/webp", "image/gif", "application/pdf"]
+
+/// A database row holds 2 MB, so larger files need a bucket.
+priv fn max_upload(c: Ctx) -> i64 { if c.req.env.bucket { 25_000_000 } else { 3_000_000 } }
+
+/// Keeps letters of any language, digits, and ". _ - space".
+priv fn clean_name(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        let ascii_ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-' || ch == ' '
+        // From À up, without punctuation, direction marks and other invisible characters.
+        let letter = ch >= 0xC0 && !(ch >= 0x2000 && ch <= 0x2BFF) && !(ch >= 0x3000 && ch <= 0x303F) && !(ch >= 0xE000 && ch <= 0xF8FF) && !(ch >= 0xFE00 && ch <= 0xFFFF)
+        if ascii_ok || letter { out.push_char(ch) } else { out.push("_") }
+    }
+    let n = kit.count_chars(out)
+    // The end matters most: it has the extension.
+    if n > 120 {
+        let tail = ""
+        let i: u64 = 0
+        for ch in out.chars() {
+            if i >= n - 120 { tail.push_char(ch) }
+            i += 1
+        }
+        return tail
+    }
+    if out.is_empty() { "file" } else { out }
+}
+
+priv fn clean_type(raw: str) -> str {
+    let slash: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '+' || b == '-'
+        if b == '/' { slash += 1 } else if !ok { return "application/octet-stream" }
+    }
+    if slash != 1 || raw.starts_with("/") || raw.ends_with("/") { "application/octet-stream" } else { raw.lower() }
+}
+
+/// Removes a file for good.
+pub fn delete_file(id: str) needs { Host } fails { Stop } {
+    let row: Option<File> = db.sql("SELECT * FROM files WHERE id = ?").text(id).first()?
+    let .Some(file) = row else { return }
+    if file.storage == "r2" { let _ = platform("{\"op\":\"drop\",\"id\":${std.json.encode(id)}}")? }
+    let _ = db.sql("DELETE FROM files WHERE id = ?").text(id).run()?
+}
+
+/// Asks for something about stored files, and answers the number in the reply.
+priv fn platform(request: str) -> i64 needs { Host } fails { Stop } {
+    let raw = call(request)
+    let at = std.json.Cursor.new(raw)
+    if (at.opt_str("error") ?? .None) is .Some(text) { fail .Broken("Files: $text") }
+    at.i64_or("ok", 0) ?? 0
+}
+
+pub fn file_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    // The browser sends the file as the raw body. It never enters this program's memory.
+    if c.on("POST", "/files") {
+        let user = c.must_login()?
+        c.must("files.upload")?
+        if c.req.length > max_upload(c) { fail .User("This file is too large.") }
+        let raw = ""
+        std.enc.push_percent_decode_lossy(mut raw, c.req.file_name)
+        let id = random_token(12)
+        let storage = if c.req.env.bucket { "r2" } else { "d1" }
+        let name = clean_name(raw)
+        let _ = db.sql("INSERT INTO files (id, name, mime, size, storage, members_only, user_id, created_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?)")
+            .text(id).text(name).text(clean_type(c.req.kind)).text(storage).flag(c.req.members_only == "1").int(user).int(c.now).run()?
+        // Answers how many bytes were kept, 0 for an empty file, or -1 when there were too many.
+        let size = try { platform("{\"op\":\"store\",\"id\":\"$id\",\"storage\":\"$storage\",\"max\":${max_upload(c)}}")? } catch {
+            e => {
+                delete_file(id)?
+                fail e
+            }
+        }
+        if size < 1 {
+            delete_file(id)?
+            if size == 0 { fail .User("Choose a file first.") } else { fail .User("This file is too large.") }
+        }
+        let file: File = db.sql("UPDATE files SET size = ? WHERE id = ? RETURNING *").int(size).text(id).found()?
+        c.audit("file.upload", name)?
+        return .Some(Reply { kind: "application/json", body: "{\"id\":\"$id\",\"name\":${std.json.encode(file.name)},\"url\":${std.json.encode(file.url())}}" })
+    }
+
+    if c.on("GET", "/files/{key}/{name}") {
+        let file: File = db.sql("SELECT * FROM files WHERE id = ?").text(c.arg(0)).found()?
+        let inside = file.members_only == 1
+        if inside && !c.logged_in() { fail .Denied }
+        let shown = kit.has(INLINE, file.mime)
+        let how = if shown { "inline" } else { "attachment" }
+        c.header("content-disposition", "$how; filename*=UTF-8''${kit.url_part(file.name)}")
+        c.header("cache-control", if inside || c.setting_on("site.private") { "private, max-age=3600" } else { "public, max-age=31536000, immutable" })
+        c.header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        return .Some(Reply { kind: if shown { file.mime.clone() } else { "application/octet-stream" }, file: file.id.clone(), storage: file.storage.clone() })
+    }
+    .None
+}

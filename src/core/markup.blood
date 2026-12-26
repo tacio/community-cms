@@ -1,0 +1,40 @@
+/// The templates of this site: `markup"<p>$text</p>"`.
+///
+/// They escape every value for the place where it stands, as `html"..."` does. The difference is what
+/// happens to a template with a mistake in it, such as an element that is never closed. `html"..."`
+/// quietly answers nothing, and part of a page goes missing. This one leaves a mark, and `ui.page`
+/// stops and writes in the log where the broken template starts.
+namespace markup
+
+/// People cannot forge it: in what they write, "<" is always escaped.
+pub const MARK: str = "<broken-template"
+
+pub struct Interpolator {
+    priv inner: html.Interpolator
+    /// How the template starts.
+    priv start: str
+}
+
+@interpolator
+@inline
+pub fn begin(holes: u64, static_bytes: u64) -> Interpolator { Interpolator { inner: html.begin(holes, static_bytes), start: "" } }
+
+pub fn Interpolator.lit(mut b: Interpolator, chunk: str) {
+    if b.start.is_empty() { b.start = kit.clip(chunk, 80) }
+    b.inner.lit(chunk)
+}
+
+@inline
+pub fn Interpolator.val<T: html.Render>(mut b: Interpolator, value: T) { b.inner.val(value) }
+
+pub fn Interpolator.finish(move b: Interpolator) -> html.Html {
+    let Interpolator { inner, start } = b
+    let out = inner.finish()
+    if out.is_empty() && !start.is_empty() { html"<broken-template data-start='$start'></broken-template>" } else { out }
+}
+
+/// Where the first broken template of a page starts, if there is one.
+pub fn broken(page: str) -> Option<str> {
+    let at = std.text.find(page, MARK) ?? page.len()
+    if at == page.len() { .None } else { .Some(kit.clip(page[at..].clone(), 160)) }
+}

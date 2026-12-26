@@ -1,0 +1,342 @@
+/// Accounts: first run, logging in, joining, invitations and passwords.
+///
+/// The free plan gives each request 10 ms of processor time, far too little for a slow password
+/// hash on the server. So the browser does the slow part (PBKDF2, 600,000 rounds, see
+/// public/app.js) and sends the resulting 256-bit key. The server stores only the SHA-256 of that
+/// key. Someone who steals the database still has to run the full PBKDF2 for every guess, and the
+/// password itself never leaves the browser.
+namespace cms
+
+priv fn is_secure(c: Ctx) -> bool { c.req.origin.starts_with("https:") }
+pub fn session_cookie(c: Ctx) -> str { if is_secure(c) { "__Host-session" } else { "session" } }
+
+pub fn start_session(mut c: Ctx, user: i64) needs { Host } fails { Stop } {
+    let token = random_token()
+    let _ = db.sql("INSERT INTO sessions VALUES (?, ?, ?)").text(sha256(token)).int(user).int(c.now + SESSION_DAYS * kit.DAY).run()?
+    let secure = if is_secure(c) { "; Secure" } else { "" }
+    c.header("set-cookie", "${session_cookie(c)}=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=34560000$secure")
+}
+
+// ---------- Links that work once ----------
+
+@derive(std.Json)
+pub struct LinkData { pub email: str = "", pub role: str = "" }
+
+/// Creates a link for "invite", "reset" or "verify". Only its hash is stored.
+pub fn create_link(c: Ctx, kind: str, user: Option<i64>, data: LinkData, time: i64) -> str needs { Host } fails { Stop } {
+    let token = random_token()
+    let by: Option<i64> = if c.logged_in() { .Some(c.user_id()) } else { .None }
+    let _ = db.sql("INSERT INTO tokens (token_hash, kind, user_id, data, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .text(sha256(token)).text(kind).opt_int(user).text(std.json.encode(data)).opt_int(by).int(c.now + time).run()?
+    "${c.origin}/$kind/$token"
+}
+
+@derive(std.Json)
+priv struct Token { user_id: Option<i64>, data: str }
+
+priv const USED_LINK: str = "This link has expired or was already used. Ask for a new one."
+
+priv fn read_token(c: Ctx, kind: str) -> Token needs { Host } fails { Stop } {
+    let row: Option<Token> = db.sql("SELECT user_id, data FROM tokens WHERE token_hash = ? AND kind = ? AND expires_at > ?")
+        .text(sha256(c.arg(0))).text(kind).int(c.now).first()?
+    let .Some(token) = row else { fail .User(USED_LINK) }
+    token
+}
+
+/// Deletes the token, and stops unless this call was the one that used it.
+priv fn use_token(c: Ctx) needs { Host } fails { Stop } {
+    if db.sql("DELETE FROM tokens WHERE token_hash = ?").text(sha256(c.arg(0))).run()? == 0 { fail .User(USED_LINK) }
+}
+
+// ---------- Passwords ----------
+
+pub struct NewPassword { pub salt: str, pub hash: str }
+
+/// What the browser sends in place of a new password.
+pub fn new_password(f: Form) -> NewPassword needs { Host } fails { Stop } {
+    let salt = f.text("salt")?
+    let key = f.text("key")?
+    if !kit.is_hex(salt, 32) || !kit.is_hex(key, 64) {
+        fail .User("JavaScript is needed to protect your password. Turn it on and try again.")
+    }
+    NewPassword { salt, hash: sha256(key) }
+}
+
+/// Saves a password and logs the person out everywhere.
+pub fn set_password(user: i64, p: NewPassword) needs { Host } fails { Stop } {
+    let _ = db.batch([
+        db.sql("UPDATE users SET salt = ?, password_hash = ? WHERE id = ?").text(p.salt).text(p.hash).int(user),
+        db.sql("DELETE FROM sessions WHERE user_id = ?").int(user),
+        db.sql("DELETE FROM tokens WHERE user_id = ? AND kind = 'reset'").int(user),
+    ])?
+}
+
+/// `kind` is "new" or "login".
+pub fn password_form(c: Ctx, kind: str, url: str, button: str, fields: html.Html = html.Html.empty()) -> html.Html {
+    let new = kind == "new"
+    // The password has no name attribute, so it is never submitted.
+    markup"""
+    <form method="post" action="$url" data-password="$kind" class="stack" data-short="${c.t("Use at least 10 characters.")}" data-error="${c.t("Something went wrong. Please try again.")}">
+    $fields
+    <label class="field"><span class="label">${c.t("Password")}</span>
+    <input type="password" required ${html.attr_if("minlength", "10", new)} autocomplete="${if new { "new-password" } else { "current-password" }}">
+    ${ui.when(new, markup"<span class='help'>${c.t("At least 10 characters. A few random words work well.")}</span>")}</label>
+    <input type="hidden" name="salt"><input type="hidden" name="key">
+    <button>$button</button>
+    <noscript class="flash">${c.t("JavaScript is needed to protect your password. Turn it on and try again.")}</noscript>
+    </form>
+    """
+}
+
+priv fn insert_user(c: Ctx, email: str, name: str, status: str, p: NewPassword) -> i64 needs { Host } fails { Stop } {
+    let row: Option<db.Id> = db.sql("""
+        INSERT INTO users (email, name, status, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (email) DO NOTHING RETURNING id
+        """).text(email).text(name).text(status).text(p.salt).text(p.hash).int(c.now).first()?
+    let .Some(user) = row else { fail .User("There is already an account with this email. Try logging in.") }
+    user.id
+}
+
+pub fn is_claimed() -> bool needs { Host } fails { Stop } { db.sql("SELECT COUNT(*) AS n FROM user_roles WHERE role_id = 'admin'").count()? > 0 }
+
+/// Random value kept in the database, created the first time it is needed.
+priv fn site_secret(c: Ctx) -> str needs { Host } fails { Stop } {
+    let saved = c.setting("site.secret")
+    if !saved.is_empty() { return saved }
+    let _ = db.sql("INSERT OR IGNORE INTO settings VALUES ('site.secret', ?)").text(setting_text(random_token())).run()?
+    let row: db.Name = db.sql("SELECT value AS name FROM settings WHERE key = 'site.secret'").found()?
+    std.json.decode<str>(row.name) ?? row.name
+}
+
+/// Invitations can only carry a role whose powers the inviter already has.
+pub fn Ctx.may_invite_as(c: Ctx, role: str) -> bool needs { Host } fails { Stop } {
+    role.is_empty() || (c.can("roles.assign") && c.covers(role_permissions(role)?))
+}
+
+@derive(std.Json)
+priv struct Login { id: i64, status: str, password_hash: Option<str> }
+@derive(std.Json)
+priv struct Salt { salt: Option<str> }
+
+priv fn narrow(body: html.Html) -> html.Html { markup"<div class='narrow'>$body</div>" }
+
+priv fn name_field(c: Ctx) -> html.Html { ui.field(c.t("Your name"), "name", required: true, max: 80, autocomplete: "name") }
+priv fn email_field(c: Ctx, value: str = "") -> html.Html {
+    ui.field(c.t("Email"), "email", kind: "email", required: true, value: value.clone(), autocomplete: "username")
+}
+
+/// Answers None when the address belongs to another part of the site.
+pub fn auth_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    let closed = c.setting("site.registration") == "closed"
+
+    // ----- First run -----
+
+    if c.on("GET", "/setup") {
+        if is_claimed()? { return .Some(c.go("/")) }
+        let body = if c.req.env.setup_code.is_empty() {
+            markup"""
+            <div class="prose"><p>Choose a setup code, so that nobody else can claim this site. Run this command, type any code you like, then reload this page.</p>
+            <pre>npx wrangler secret put SETUP_CODE</pre></div>
+            """
+        } else {
+            let locale = if c.req.language.starts_with("pt") { "pt-BR" } else { "en" }
+            password_form(c, "new", "/setup", "Create site", markup"""
+                ${ui.field("Setup code", "code", kind: "password", required: true, help: "The value of SETUP_CODE", autocomplete: "off")}
+                ${ui.field("Site name", "site", required: true)}
+                ${ui.select("Language", "locale", locale, locales())}
+                <input type="hidden" name="tz" data-timezone>
+                ${name_field(c)}${email_field(c)}
+                """)
+        }
+        return .Some(ui.page(mut c, "Set up", narrow(markup"${ui.heading("Set up your site", sub: ui.text("Configure o seu site"))}$body"), bare: true)?)
+    }
+    if c.on("POST", "/setup") {
+        if is_claimed()? { fail .NotFound }
+        if c.limited("setup:${c.req.ip}", 10, kit.HOUR)? { fail .User(TOO_MANY) }
+        let f = c.form()
+        let code = c.req.env.setup_code.clone()
+        if code.is_empty() || !kit.same_digest(sha256(f.text("code")?), sha256(code)) { fail .User("The setup code is not right.") }
+        let password = new_password(f)?
+        let tz = f.text("tz")?
+        let site = f.text("site", required: true)?
+        let id = insert_user(c, f.email()?, f.text("name", required: true, max: 80)?, "active", password)?
+        let _ = db.sql("INSERT INTO user_roles VALUES (?, 'admin')").int(id).run()?
+        save_settings([
+            ("site.name", setting_text(site)),
+            ("site.locale", setting_text(f.one_of("locale", ["en", "pt-BR"]))),
+            ("site.tz", setting_text(if is_time_zone(tz) { tz } else { "UTC" })),
+            ("site.url", setting_text(c.req.origin)),
+        ])?
+        start_session(mut c, id)?
+        return .Some(c.go("/admin"))
+    }
+
+    // ----- Log in and out -----
+
+    if c.on("GET", "/login") {
+        let next = kit.safe_path(c.query("next"))
+        if c.logged_in() { return .Some(c.go(next)) }
+        let title = c.t("Log in")
+        let join = ui.when(!closed, markup"<a href='/register'>${c.t("Create an account")}</a>")
+        return .Some(ui.page(mut c, title, narrow(markup"""
+            ${ui.heading(title)}
+            ${password_form(c, "login", "/login", title, markup"<input type='hidden' name='next' value='$next'>${email_field(c)}")}
+            <p class="after-form"><a href="/forgot">${c.t("I forgot my password")}</a>$join</p>
+            """))?)
+    }
+    if c.on("POST", "/login/salt") {
+        let email = c.form().email()?
+        let row: Option<Salt> = db.sql("SELECT salt FROM users WHERE email = ?").text(email).first()?
+        let known: Option<str> = if row is .Some(r) { r.salt.clone() } else { .None }
+        // Unknown addresses get a stable made-up salt, so this does not reveal who has an account.
+        let salt = if known is .Some(s) { s.clone() } else { kit.clip(sha256("${site_secret(c)?}:$email"), 32) }
+        return .Some(Reply { kind: "application/json", body: "{\"salt\":${std.json.encode(salt)}}" })
+    }
+    if c.on("POST", "/login") {
+        let f = c.form()
+        let email = f.email()?
+        let ip = c.req.ip.clone()
+        if c.limited("login:$ip", 30, 15 * kit.MINUTE)? || c.limited("login:$ip:$email", 10, 15 * kit.MINUTE)? || c.limited("login:$email", 100, kit.HOUR)? {
+            fail .User(TOO_MANY)
+        }
+        let row: Option<Login> = db.sql("SELECT id, status, password_hash FROM users WHERE email = ?").text(email).first()?
+        let wrong = "The email or password is not right."
+        let .Some(user) = row else { fail .User(wrong) }
+        let saved = user.password_hash ?? ""
+        // Both sides are digests, so comparing them gives nothing away.
+        if saved.is_empty() || !kit.same_digest(sha256(f.text("key")?), saved) { fail .User(wrong) }
+        if user.status == "pending" { fail .User("Your account is waiting for approval.") }
+        if user.status == "unverified" { fail .User("Open the link we sent to your email first.") }
+        if user.status != "active" { fail .User("This account is suspended.") }
+        let _ = db.sql("DELETE FROM rate_limits WHERE key = ?").text("login:$ip:$email").run()?
+        start_session(mut c, user.id)?
+        return .Some(c.go(kit.safe_path(f.text("next", max: 500)?)))
+    }
+    if c.on("POST", "/logout") {
+        let name = session_cookie(c)
+        let token = c.cookie(name)
+        if !token.is_empty() { let _ = db.sql("DELETE FROM sessions WHERE token_hash = ?").text(sha256(token)).run()? }
+        let secure = if is_secure(c) { "; Secure" } else { "" }
+        c.header("set-cookie", "$name=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0$secure")
+        return .Some(c.go("/"))
+    }
+
+    // ----- New accounts -----
+
+    if c.on("GET", "/register") {
+        if c.logged_in() { return .Some(c.go("/")) }
+        let title = c.t("Create an account")
+        let waits = c.setting("site.registration") == "approval"
+        let sub = ui.when(waits, ui.text(c.t("Someone from the team will approve your account before you can log in.")))
+        let body = if closed { markup"<p>${c.t("You need an invitation to join. Ask someone from the team.")}</p>" } else {
+            password_form(c, "new", "/register", c.t("Create account"), markup"${name_field(c)}${email_field(c)}${ui.honeypot()}")
+        }
+        return .Some(ui.page(mut c, title, narrow(markup"${ui.heading(title, sub: sub)}$body"))?)
+    }
+    if c.on("POST", "/register") {
+        if closed { fail .NotFound }
+        let f = c.form()
+        if c.limited("register:${c.req.ip}", 5, kit.HOUR)? { fail .User(TOO_MANY) }
+        if f.is_robot() { return .Some(c.go("/")) }
+        let email = f.email()?
+        let name = f.text("name", required: true, max: 80)?
+        let status = if c.setting("site.registration") == "approval" { "pending" } else if c.can_email() { "unverified" } else { "active" }
+        let id = insert_user(c, email, name, status, new_password(f)?)?
+        if status == "active" {
+            let _ = ask(mut c, .UserActivated(id))?
+            start_session(mut c, id)?
+            return .Some(c.go("/"))
+        }
+        if status == "pending" {
+            c.notify(users_who("users.approve")?, Notice { text: "{name} asked to join", vars: [("name", name)], url: "/admin/users?status=pending", email: true })?
+            c.flash(c.t("Thank you! You can log in as soon as your account is approved."))
+        } else {
+            let link = create_link(c, "verify", .Some(id), LinkData {}, 2 * kit.DAY)?
+            c.send([Mail { to: email, subject: c.t("Confirm your email"), text: "${c.t("Open this link to finish creating your account:")}\n\n$link" }])
+            c.flash(c.t("We sent you an email. Open the link in it to finish."))
+        }
+        return .Some(c.go("/login"))
+    }
+
+    // Asks for a click, so that mail scanners that open links do not use them up.
+    if c.on("GET", "/verify/{token}") {
+        let _ = read_token(c, "verify")?
+        let title = c.t("Confirm your email")
+        return .Some(ui.page(mut c, title, narrow(markup"${ui.heading(title)}<form method='post'><button>${c.t("Confirm")}</button></form>"))?)
+    }
+    if c.on("POST", "/verify/{token}") {
+        let id = read_token(c, "verify")?.user_id ?? 0
+        use_token(c)?
+        if db.sql("UPDATE users SET status = 'active' WHERE id = ? AND status = 'unverified'").int(id).run()? == 0 { fail .User(USED_LINK) }
+        let _ = ask(mut c, .UserActivated(id))?
+        start_session(mut c, id)?
+        return .Some(c.go("/"))
+    }
+
+    if c.on("GET", "/invite/{token}") {
+        let invite = std.json.decode<LinkData>(read_token(c, "invite")?.data) ?? LinkData {}
+        let site = c.setting("site.name")
+        let title = c.t("Create an account")
+        return .Some(ui.page(mut c, title, narrow(markup"""
+            ${ui.heading(c.tv("You are invited to {site}", [("site", site)]))}
+            ${password_form(c, "new", c.req.path, c.t("Create account"), markup"${name_field(c)}${email_field(c, invite.email)}")}
+            """))?)
+    }
+    if c.on("POST", "/invite/{token}") {
+        let invite = std.json.decode<LinkData>(read_token(c, "invite")?.data) ?? LinkData {}
+        let f = c.form()
+        let password = new_password(f)?
+        let id = insert_user(c, f.email()?, f.text("name", required: true, max: 80)?, "pending", password)?
+        try { use_token(c)? } catch {
+            e => {
+                let _ = db.sql("DELETE FROM users WHERE id = ?").int(id).run()?
+                fail e
+            }
+        }
+        let _ = db.batch([
+            db.sql("UPDATE users SET status = 'active' WHERE id = ?").int(id),
+            db.sql("INSERT INTO user_roles SELECT ?, id FROM roles WHERE id = ? AND id NOT IN ('guest', 'member')").int(id).text(invite.role),
+        ])?
+        let _ = ask(mut c, .UserActivated(id))?
+        start_session(mut c, id)?
+        return .Some(c.go("/"))
+    }
+
+    // ----- Forgotten passwords -----
+
+    if c.on("GET", "/forgot") {
+        let title = c.t("I forgot my password")
+        let body = if c.can_email() {
+            markup"<form method='post' class='stack'>${email_field(c)}<button>${c.t("Send me a link")}</button></form>"
+        } else {
+            markup"<p>${c.t("Ask someone from the team for a link to choose a new password.")}</p>"
+        }
+        return .Some(ui.page(mut c, title, narrow(markup"${ui.heading(title)}$body"))?)
+    }
+    if c.on("POST", "/forgot") {
+        let email = c.form().email()?
+        if c.limited("forgot:${c.req.ip}", 5, kit.HOUR)? || c.limited("forgot:$email", 3, kit.HOUR)? { fail .User(TOO_MANY) }
+        let user: Option<db.Id> = db.sql("SELECT id FROM users WHERE email = ? AND status = 'active'").text(email).first()?
+        if user is .Some(u) && c.can_email() {
+            let link = create_link(c, "reset", .Some(u.id), LinkData {}, kit.HOUR)?
+            let text = c.t("Open this link to choose a new password. If you did not ask for it, ignore this message.")
+            c.send([Mail { to: email, subject: c.t("Choose a new password"), text: "$text\n\n$link" }])
+        }
+        c.flash(c.t("If there is an account with that email, we sent a link to it."))
+        return .Some(c.go("/login"))
+    }
+    if c.on("GET", "/reset/{token}") {
+        let _ = read_token(c, "reset")?
+        let title = c.t("Choose a new password")
+        return .Some(ui.page(mut c, title, narrow(markup"${ui.heading(title)}${password_form(c, "new", c.req.path, c.t("Save password"))}"))?)
+    }
+    if c.on("POST", "/reset/{token}") {
+        let id = read_token(c, "reset")?.user_id ?? 0
+        let password = new_password(c.form())?
+        use_token(c)?
+        set_password(id, password)?
+        c.flash(c.t("Your new password is saved. Log in with it."))
+        return .Some(c.go("/login"))
+    }
+    .None
+}

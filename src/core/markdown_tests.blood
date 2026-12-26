@@ -1,0 +1,29 @@
+namespace kit
+
+test "people's text cannot run scripts" {
+    let page = markdown("<script>alert(1)</script> [x](javascript:alert(1)) ![y](data:text/html,x) **ok** <img src=x onerror=alert(1)> [q](https://a.b/\"onclick=\"x)")
+    let text = page.as_str()
+    assert !text.contains("<script") && !text.contains("href=\"javascript") && !text.contains("src=\"data") && !text.contains("<img") && !text.contains("\"onclick")
+    assert text.contains("<strong>ok</strong>")
+}
+
+test "links to other sites are marked, and those to this site are not" {
+    assert markdown("[a](https://a.b)").as_str() == "<p><a rel=\"nofollow ugc noopener\" href=\"https://a.b\">a</a></p>\n"
+    assert markdown("[a](/pages/x)").as_str() == "<p><a href=\"/pages/x\">a</a></p>\n"
+    assert markdown("[a](//evil.example)").as_str().contains("rel=\"nofollow")
+    assert markdown("![a](/files/x.png)").as_str() == "<p><img loading=\"lazy\" src=\"/files/x.png\" alt=\"a\" /></p>\n"
+}
+
+test "line breaks are kept, code is left alone" {
+    assert markdown("one\ntwo").as_str() == "<p>one<br />\ntwo</p>\n"
+    assert markdown("```\na\nb\n```").as_str() == "<pre><code>a\nb\n</code></pre>\n"
+    assert markdown("<https://a.b>").as_str().contains(">https://a.b</a>")
+    assert markdown("# Hi\n- a\n- b").as_str() == "<h1>Hi</h1>\n<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n"
+}
+
+test "excerpts are plain text" {
+    assert excerpt("# Hello **you**\n\nSee [the page](/x) ![photo](/y.png) now") == "Hello you See the page now"
+    assert excerpt("one two three", 8) == "one two…"
+    assert excerpt("maçã maçã", 6) == "maçã…"
+    assert excerpt("") == ""
+}

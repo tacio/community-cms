@@ -1,0 +1,90 @@
+/// Notices inside the site, and email through Resend when it is set up.
+namespace cms
+
+pub struct Mail { pub to: str, pub subject: str, pub text: str }
+
+pub fn Ctx.can_email(c: Ctx) -> bool { !c.req.env.email_key.is_empty() && !c.req.env.email_from.is_empty() }
+
+@derive(std.Json)
+priv struct Envelope { from: str, to: Vec<str>, subject: str, text: str }
+
+/// Sends in groups of 100, after the page is ready. Does nothing when email is not set up.
+pub fn Ctx.send(c: Ctx, mails: Vec<Mail>) needs { Host } {
+    if !c.can_email() { return }
+    let group: Vec<Envelope> = []
+    for i in 0..mails.len() {
+        let subject = kit.join(std.text.split_whitespace(mails[i].subject), " ")
+        group.push(Envelope { from: c.req.env.email_from.clone(), to: [mails[i].to.clone()], subject, text: mails[i].text.clone() })
+        if group.len() == 100 || i + 1 == mails.len() {
+            post_later("https://api.resend.com/emails/batch", "Bearer ${c.req.env.email_key}", std.json.encode(group))
+            group = []
+        }
+    }
+}
+
+pub struct Notice {
+    /// English text; it is translated when shown.
+    pub text: str
+    pub vars: Vec<(str, str)> = []
+    /// Path on this site.
+    pub url: str
+    /// Also send by email to people who accept email.
+    pub email: bool = false
+}
+
+pub fn vars_to_json(vars: Vec<(str, str)>) -> str {
+    let out = "{"
+    for (k, v) in vars {
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode(k)}:${std.json.encode(v)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn vars_from_json(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    try {
+        let at = std.json.Cursor.new(text)
+        while at.next_field()? is .Some(f) { out.push((f.key_str()?, f.value.as_str() ?? "")) }
+    } catch {
+        std.json.Bad { .. } => {}
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Email { email: str }
+
+/// Tells people something. Skips whoever did it, and anyone who already has the same unread notice.
+pub fn Ctx.notify(c: Ctx, people: Vec<i64>, notice: Notice) needs { Host } fails { Stop } {
+    let me = c.user_id()
+    let ids = people.filter { id => id != me }
+    if ids.len() == 0 { return }
+    let told = db.sql("""
+        INSERT INTO notifications (user_id, text, vars, url, created_at)
+        SELECT u.id, ?2, ?3, ?4, ?5 FROM users u
+        WHERE u.id IN (SELECT value FROM json_each(?1)) AND u.status = 'active'
+          AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id = u.id AND n.read_at IS NULL AND n.url = ?4 AND n.text = ?2)
+        RETURNING user_id AS id
+        """).text(kit.json_ids(ids)).text(notice.text).text(vars_to_json(notice.vars)).text(notice.url).int(c.now).ids()?
+    if !notice.email || !c.can_email() || told.len() == 0 { return }
+    let to: Vec<Email> = db.sql("SELECT email FROM users WHERE email_notifications = 1 AND id IN (SELECT value FROM json_each(?))")
+        .text(kit.json_ids(told)).all()?
+    let subject = c.tv(notice.text, notice.vars)
+    let account = "${c.origin}/account"
+    let stop = c.tv("To stop these emails, change your account settings: {url}", [("url", account)])
+    let text = "$subject\n\n${c.origin}${notice.url}\n\n—\n${c.setting("site.name")}\n$stop"
+    c.send(to.map { p => Mail { to: p.email.clone(), subject: subject.clone(), text: text.clone() } })
+}
+
+/// Ids of active people who hold a permission through any of their roles.
+pub fn users_who(permission: str) -> Vec<i64> needs { Host } fails { Stop } {
+    db.sql("""
+        SELECT DISTINCT ur.user_id AS id FROM user_roles ur
+        JOIN role_permissions rp ON rp.role_id = ur.role_id AND rp.permission IN (?, '*')
+        JOIN users u ON u.id = ur.user_id AND u.status = 'active'
+        """).text(permission).ids()?
+}
+
+pub fn everyone() -> Vec<i64> needs { Host } fails { Stop } { db.sql("SELECT id FROM users WHERE status = 'active'").ids()? }

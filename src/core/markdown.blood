@@ -1,0 +1,101 @@
+/// What people write, as safe HTML.
+namespace kit
+
+/// A line break in the text is a line break on the page, except inside code.
+priv fn keep_breaks(source: str) -> str {
+    let out = std.text.with_capacity(source.len() + 64)
+    let fence = ""
+    for line in source.replace("\r\n", "\n").split("\n") {
+        let text = line.trim()
+        if fence.is_empty() {
+            if text.starts_with("```") { fence = "```" } else if text.starts_with("~~~") { fence = "~~~" }
+        } else if text.starts_with(fence) {
+            fence = ""
+        }
+        // A line that starts with a tag would turn formatting off for the whole paragraph.
+        if fence.is_empty() && text.starts_with("<") && !text.starts_with("<http") {
+            out.push(line.replace("<", "\\<"))
+        } else {
+            out.push(line)
+        }
+        if fence.is_empty() && !text.is_empty() && !text.starts_with("|") { out.push("  ") }
+        out.push("\n")
+    }
+    out
+}
+
+/// HTML in the source is shown as text and only web, email and same-site links are kept, so
+/// members' text is safe to show as it is.
+pub fn markdown(source: str) -> html.Html {
+    let page = md.to_html_with(keep_breaks(source), md.Options.gfm())
+    // Quotes in the text are escaped by `md`, so these can only be tags that it wrote.
+    let mark = "<a rel=\"nofollow ugc noopener\" href=\""
+    let linked = page.replace("<a href=\"http", "${mark}http").replace("<a href=\"//", "$mark//")
+    html.Html.raw_trusted(linked.replace("<img src=\"", "<img loading=\"lazy\" src=\""))
+}
+
+/// Skips "](address)" when the text continues with one.
+priv fn after_link(b: [u8], at: u64) -> u64 {
+    if at + 1 >= b.len() || b[at] != ']' || b[at + 1] != '(' { return at }
+    for i in at..b.len() {
+        if b[i] == ')' { return i + 1 }
+    }
+    at
+}
+
+/// Plain-text beginning of a Markdown text.
+pub fn excerpt(source: str, length: u64 = 180) -> str {
+    let b: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(length * 2)
+    let i: u64 = 0
+    let space = false
+    let line_start = true
+    let image = false
+    // Reads a little more than needed, then cuts between words.
+    while i < b.len() && out.len() < length * 4 + 8 {
+        let ch = b[i]
+        if ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t' {
+            if ch == '\n' { line_start = true }
+            space = out.len() > 0
+            i += 1
+            continue
+        }
+        if line_start && (ch == '#' || ch == '>' || ch == '-') {
+            i += 1
+            continue
+        }
+        if ch == '*' || ch == '_' || ch == '`' || ch == '~' {
+            i += 1
+            continue
+        }
+        line_start = false
+        if ch == '!' && i + 1 < b.len() && b[i + 1] == '[' {
+            image = true
+            i += 2
+            continue
+        }
+        if ch == '[' {
+            i += 1
+            continue
+        }
+        if ch == ']' {
+            let next = after_link(b, i)
+            image = false
+            if next > i {
+                i = next
+                continue
+            }
+        }
+        if !image {
+            if space { out.push_byte(' ') }
+            space = false
+            out.push_byte(ch)
+        }
+        i += 1
+    }
+    let text = std.text.from_utf8_lossy(out)
+    if count_chars(text) <= length && i >= b.len() { return text }
+    let cut = clip(text, length)
+    let last = std.text.rfind(cut, " ") ?? cut.len()
+    "${cut[0..last]}…"
+}

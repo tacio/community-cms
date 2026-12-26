@@ -1,0 +1,114 @@
+/// A contact form for visitors, with an inbox for the team.
+namespace contact
+
+@derive(std.Json)
+priv struct Message { id: i64, name: str, email: str, body: str, created_at: i64, done: i64 }
+
+pub layer Contact: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "contact"
+            name: "Contact"
+            description: "A contact form for visitors, with an inbox for the team."
+            permissions: [cms.Permission { key: "contact.manage", label: "Read and handle contact messages", roles: ["moderator"] }]
+            settings: [cms.Setting { key: "intro", label: "Text above the form" }]
+            nav: [cms.NavItem { href: "/contact", label: "Contact" }]
+            admin_nav: [cms.NavItem { href: "/admin/contact", label: "Messages", permission: "contact.manage" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE contact_messages (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0
+                )
+                """,
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if c.on("GET", "/") {
+            let title = c.t("Contact")
+            let (name, email) = if c.user is .Some(u) { (u.name.clone(), u.email.clone()) } else { ("", "") }
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title, sub: ui.text(c.setting("contact.intro")))}
+                <form method="post" class="stack">
+                ${ui.field(c.t("Your name"), "name", value: name, required: true, max: 80, autocomplete: "name")}
+                ${ui.field(c.t("Email"), "email", kind: "email", value: email, required: true, autocomplete: "email")}
+                ${ui.text_area(c.t("Message"), "body", rows: 6, required: true)}
+                ${ui.honeypot()}
+                <button>${c.t("Send message")}</button>
+                </form>
+                </div>
+                """)?
+        }
+        if c.on("POST", "/") {
+            let f = c.form()
+            if c.limited("contact:${c.req.ip}", 5, kit.HOUR)? { fail .User(cms.TOO_MANY) }
+            if !f.is_robot() {
+                let name = f.text("name", required: true, max: 80)?
+                let _ = db.sql("INSERT INTO contact_messages (name, email, body, created_at) VALUES (?, ?, ?, ?)")
+                    .text(name).text(f.email()?).text(f.text("body", required: true, max: 2000)?).int(c.now).run()?
+                c.notify(cms.users_who("contact.manage")?, cms.Notice { text: "New message from {name}", vars: [("name", name)], url: "/admin/contact", email: true })?
+            }
+            c.flash(c.t("Thank you! We got your message."))
+            return c.go("/contact")
+        }
+        fail .NotFound
+    }
+
+    fn admin(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        c.must("contact.manage")?
+        if c.on("GET", "/") {
+            let rows: Vec<Message> = cms.paged_sql(db.sql("SELECT * FROM contact_messages ORDER BY done, id DESC LIMIT ? OFFSET ?"), c.page_number()).all()?
+            let more = ui.has_more(mut rows)
+            let title = c.t("Messages")
+            let list = rows.map { m =>
+                let done = m.done == 1
+                let mark = ui.action("/admin/contact/${m.id}/done", if done { c.t("Mark as open") } else { c.t("Mark as handled") }, name: "on", value: if done { "0" } else { "1" })
+                let delete = ui.action("/admin/contact/${m.id}/delete", c.t("Delete"), kind: "link", confirm: c.t("Delete this message?"))
+                markup"""
+                <div class="post">
+                <p><strong>${m.name}</strong> <a href="mailto:${m.email}">${m.email}</a> <span class="meta">${ui.date_time(c, m.created_at)}</span> ${ui.when(done, ui.badge(c.t("Handled"), "good"))}</p>
+                <p class="plain">${m.body}</p>
+                <div class="actions">$mark$delete</div>
+                </div>
+                """
+            }
+            return ui.admin_page(mut c, title, markup"""
+                ${ui.heading(title)}
+                ${ui.when(rows.len() == 0, ui.empty(c.t("No messages.")))}
+                $list
+                ${ui.pager(c, more)}
+                """)?
+        }
+        if c.on("POST", "/{id}/done") {
+            let _ = db.sql("UPDATE contact_messages SET done = ? WHERE id = ?").flag(c.form().on("on")).int(c.id()).run()?
+            return c.go("/admin/contact")
+        }
+        if c.on("POST", "/{id}/delete") {
+            let _ = db.sql("DELETE FROM contact_messages WHERE id = ?").int(c.id()).run()?
+            return c.go("/admin/contact")
+        }
+        fail .NotFound
+    }
+
+    fn todo(c: cms.Ctx) -> Vec<cms.Todo> fails { cms.Stop } {
+        if !c.can("contact.manage") { return [] }
+        [cms.Todo { label: "New messages", count: db.sql("SELECT COUNT(*) AS n FROM contact_messages WHERE done = 0").count()?, href: "/admin/contact" }]
+    }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("Contact", "Contato"),
+        ("A contact form for visitors, with an inbox for the team.", "Um formulário de contato para visitantes, com caixa de entrada para a equipe."),
+        ("Read and handle contact messages", "Ler e tratar mensagens de contato"), ("Text above the form", "Texto acima do formulário"),
+        ("Messages", "Mensagens"), ("New messages", "Mensagens novas"), ("Send message", "Enviar mensagem"),
+        ("New message from {name}", "Nova mensagem de {name}"), ("Thank you! We got your message.", "Obrigado! Recebemos sua mensagem."),
+        ("No messages.", "Nenhuma mensagem."), ("Handled", "Tratada"), ("Mark as open", "Marcar como aberta"),
+        ("Mark as handled", "Marcar como tratada"),
+    ]
+}

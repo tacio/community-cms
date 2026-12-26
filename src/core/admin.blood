@@ -1,0 +1,471 @@
+/// The admin area: people, roles, plugins, settings, files and the activity log.
+namespace cms
+
+@derive(std.Json)
+priv struct Role { id: str, name: str, description: str, system: i64 }
+@derive(std.Json)
+priv struct RoleCount { id: str, name: str, description: str, people: i64 }
+@derive(std.Json)
+priv struct RoleBox { id: str, name: str, description: str, has: i64 }
+@derive(std.Json)
+priv struct UserRow { id: i64, name: str, email: str, status: str, created_at: i64, roles: Option<str> }
+@derive(std.Json)
+priv struct AuditRow { name: Option<str>, action: str, target: str, created_at: i64 }
+
+/// Status, label, tone.
+priv const STATUS: [(str, str, str); 4] = [
+    ("active", "Active", "good"), ("pending", "Waiting for approval", "warn"),
+    ("unverified", "Email not confirmed", "warn"), ("suspended", "Suspended", "bad"),
+]
+priv fn status_badge(c: Ctx, status: str) -> html.Html {
+    for (key, label, tone) in STATUS { if key == status { return ui.badge(c.t(label), tone) } }
+    ui.badge(status)
+}
+
+priv fn Ctx.must_any(c: Ctx, permissions: [str]) fails { Stop } {
+    for p in permissions { if c.can(p) { return } }
+    fail .Denied
+}
+
+/// A page that shows a link once.
+priv fn show_link(mut c: Ctx, title: str, link: str, note: str) -> Reply needs { Host } fails { Stop } {
+    ui.admin_page(mut c, title, markup"""
+        ${ui.heading(title)}
+        <p>$note</p>
+        ${ui.copy_box(c, link)}
+        <p><a href="/admin/users">${c.t("Back to people")}</a></p>
+        """)?
+}
+
+priv fn read_settings(f: Form, defs: Vec<Setting>, prefix: str) -> Vec<(str, str)> fails { Stop } {
+    let out: Vec<(str, str)> = []
+    for d in defs {
+        let name = "$prefix${d.key}"
+        let value = match d.kind {
+            .Bool => setting_flag(f.on(name)),
+            .Number => {
+                let n = f.number(name)?
+                if n is .Some(x) { "$x" } else { d.default.clone() }
+            }
+            .Select => setting_text(f.one_of(name, d.options.map { o => o.0.clone() })),
+            .Color => {
+                let color = f.text(name)?.lower()
+                if !color.starts_with("#") || !kit.is_hex(color[1..].clone(), 6) { fail .User("Choose a color.") }
+                setting_text(color)
+            }
+            .Image => setting_text(f.image(name)?),
+            .Markdown => setting_text(f.body(name)?),
+            .Text => setting_text(f.text(name, max: 300, required: d.required)?),
+        }
+        out.push((name, value))
+    }
+    out
+}
+
+priv fn plugin_info(c: Ctx, id: str) -> Info fails { Stop } {
+    for info in c.infos { if info.id == id { return info.clone() } }
+    fail .NotFound
+}
+
+/// A plugin that is on and has settings.
+priv fn configurable(c: Ctx) -> Info fails { Stop } {
+    let info = plugin_info(c, c.arg(0))?
+    if !c.is_on(info.id) || info.settings.len() == 0 { fail .NotFound }
+    info
+}
+
+pub fn admin_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    if c.on("GET", "/admin") {
+        if ui.admin_nav(c).len() == 0 { fail .Denied }
+        let todo: Vec<Todo> = []
+        if c.can("users.approve") {
+            let n = db.sql("SELECT COUNT(*) AS n FROM users WHERE status = 'pending'").count()?
+            todo.push(Todo { label: "People waiting for approval", count: n, href: "/admin/users?status=pending" })
+        }
+        let more = ask(mut c, .Todo)?.todo
+        todo.append_move(move more)
+        let open = todo.filter { i => i.count > 0 }
+        let title = c.t("Overview")
+        let body = if open.len() == 0 { ui.empty(c.t("Nothing needs your attention.")) } else {
+            markup"<ul class='list'>${open.map { i => markup"<li><a href='${i.href}'>${c.t(i.label)}</a>${ui.badge("${i.count}", "warn")}</li>" }}</ul>"
+        }
+        return .Some(ui.admin_page(mut c, title, markup"${ui.heading(title)}$body")?)
+    }
+    let people = people_routes(mut c)?
+    if people is .Some(_) { return people }
+    let roles = role_routes(mut c)?
+    if roles is .Some(_) { return roles }
+    settings_routes(mut c)?
+}
+
+// ---------- People ----------
+
+priv fn people_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    if c.on("GET", "/admin/users") {
+        c.must_any(["users.view", "users.manage", "users.approve"])?
+        let status = c.query("status")
+        let q = kit.clip(c.query("q"), 100)
+        let found = db.batch([
+            paged_sql(db.sql("""
+                SELECT u.id, u.name, u.email, u.status, u.created_at,
+                  (SELECT group_concat(r.name, ', ') FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id) AS roles
+                FROM users u WHERE u.status != 'deleted' AND (?1 = '' OR u.status = ?1)
+                  AND (?2 = '' OR instr(lower(u.name), lower(?2)) OR instr(lower(u.email), lower(?2)))
+                ORDER BY u.id DESC LIMIT ?3 OFFSET ?4
+                """).text(status).text(q), c.page_number()),
+            db.sql("SELECT * FROM roles WHERE id NOT IN ('guest', 'member') ORDER BY name"),
+        ])?
+        let rows: Vec<UserRow> = found.rows(0)?
+        let roles: Vec<Role> = found.rows(1)?
+        let more = ui.has_more(mut rows)
+        let title = c.t("People")
+        let statuses: Vec<(str, str)> = [("", c.t("Everyone"))]
+        for (key, label, _) in STATUS { statuses.push((key.clone(), c.t(label))) }
+        let lines = rows.map { u =>
+            let names = (u.roles.clone() ?? "Member").split(", ").map { n => c.t(n) }
+            let roles = kit.join(names, ", ")
+            let approve = ui.when(u.status == "pending" && c.can("users.approve"), ui.action("/admin/users/${u.id}/approve", c.t("Approve"), kind: "primary"))
+            markup"""
+            <tr><td><a href="/admin/users/${u.id}">${u.name}</a><br><span class="meta">${u.email}</span></td>
+            <td>$roles</td><td>${status_badge(c, u.status)} $approve</td><td>${ui.date(c, u.created_at)}</td></tr>
+            """
+        }
+        let list = if rows.len() == 0 { ui.empty(c.t("Nobody matches.")) } else {
+            ui.table([c.t("Name"), c.t("Roles"), c.t("Status"), c.t("Since")], lines)
+        }
+        let invite = if !c.can("users.manage") { ui.none() } else {
+            let options: Vec<(str, str)> = [("", c.t("Member"))]
+            for r in roles { options.push((r.id.clone(), c.t(r.name))) }
+            let help = if c.can_email() { c.t("We send the invitation there.") } else { c.t("Optional. You get a link to share.") }
+            markup"""
+            <section><h2>${c.t("Invite someone")}</h2>
+            <form method="post" action="/admin/invites" class="stack narrow-form">
+            ${ui.field(c.t("Email"), "email", kind: "email", help: help)}
+            ${ui.when(c.can("roles.assign"), ui.select(c.t("Role"), "role", "", options))}
+            <button>${c.t("Create invitation")}</button>
+            </form></section>
+            """
+        }
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title)}
+            <form class="filters" method="get">
+            <input name="q" type="search" value="$q" placeholder="${c.t("Name or email")}" aria-label="${c.t("Name or email")}">
+            ${ui.choices("status", status, statuses, c.t("Status"))}
+            <button class="secondary">${c.t("Filter")}</button>
+            </form>
+            $list
+            ${ui.pager(c, more, "status=${kit.url_part(status)}&q=${kit.url_part(q)}&")}
+            $invite
+            """)?)
+    }
+
+    if c.on("POST", "/admin/invites") {
+        c.must("users.manage")?
+        let f = c.form()
+        let email = if f.text("email")?.is_empty() { "" } else { f.email()? }
+        let role = f.text("role")?
+        if !c.may_invite_as(role)? { fail .Denied }
+        let link = create_link(c, "invite", .None, LinkData { email: email.clone(), role: role.clone() }, 14 * kit.DAY)?
+        c.audit("user.invite", if email.is_empty() { role } else { email })?
+        let site = c.setting("site.name")
+        let sent = !email.is_empty() && c.can_email()
+        if sent {
+            let subject = c.tv("You are invited to {site}", [("site", site)])
+            c.send([Mail { to: email.clone(), subject, text: "${c.t("Open this link to create your account:")}\n\n$link" }])
+        }
+        let note = if sent { c.tv("We sent it to {email}. You can also share this link yourself.", [("email", email)]) } else {
+            c.t("Share this link. It works once, for 14 days.")
+        }
+        let title = c.t("Invitation ready")
+        return .Some(show_link(mut c, title, link, note)?)
+    }
+
+    if c.on("GET", "/admin/users/{id}") {
+        c.must_any(["users.view", "users.manage", "users.approve", "roles.assign"])?
+        let id = c.id()
+        let found = db.batch([
+            db.sql("SELECT * FROM users WHERE id = ? AND status != 'deleted'").int(id),
+            db.sql("""
+                SELECT r.*, EXISTS (SELECT 1 FROM user_roles ur WHERE ur.role_id = r.id AND ur.user_id = ?) AS has
+                FROM roles r WHERE r.id NOT IN ('guest', 'member') ORDER BY r.name
+                """).int(id),
+        ])?
+        let first: Option<User> = found.first(0)?
+        let .Some(user) = first else { fail .NotFound }
+        let roles: Vec<RoleBox> = found.rows(1)?
+        let url = "/admin/users/$id"
+        let approve = ui.when(user.status == "pending" && c.can("users.approve"), ui.action("$url/approve", c.t("Approve"), kind: "primary"))
+        let role_form = if !c.can("roles.assign") { ui.none() } else {
+            markup"""
+            <form method="post" action="$url/roles" class="stack"><fieldset><legend>${c.t("Roles")}</legend>
+            ${roles.map { r => ui.check(c.t(r.name), "role", r.has == 1, value: r.id.clone(), help: c.t(r.description)) }}
+            </fieldset><button>${c.t("Save roles")}</button></form>
+            """
+        }
+        let access = if !c.can("users.manage") { ui.none() } else {
+            let reset = ui.when(user.status == "active", ui.action("$url/reset", c.t("Create password reset link")))
+            let activate = ui.when(user.status == "unverified", ui.action("$url/activate", c.t("Activate")))
+            let suspend = if user.status == "suspended" { ui.action("$url/activate", c.t("Lift suspension")) } else {
+                ui.action("$url/suspend", c.t("Suspend"), confirm: c.t("Suspend this account and log it out?"))
+            }
+            let delete = ui.action("$url/delete", c.t("Delete account"), kind: "danger", confirm: c.t("Delete this account? This cannot be undone."))
+            markup"<section><h2>${c.t("Access")}</h2><div class='actions'>$reset$activate$suspend$delete</div></section>"
+        }
+        return .Some(ui.admin_page(mut c, user.name, markup"""
+            ${ui.heading(user.name, sub: ui.text(user.email), actions: status_badge(c, user.status))}
+            $approve$role_form$access
+            """)?)
+    }
+
+    if c.on("POST", "/admin/users/{id}/{action}") { return .Some(user_action(mut c, c.id(), c.arg(1))?) }
+    .None
+}
+
+priv fn user_action(mut c: Ctx, id: i64, action: str) -> Reply needs { Host } fails { Stop } {
+    if !kit.has(["approve", "activate", "suspend", "reset", "delete", "roles"], action) { fail .NotFound }
+    let user: User = db.sql("SELECT * FROM users WHERE id = ? AND status != 'deleted'").int(id).found()?
+    c.must(match action {
+        "approve" => "users.approve",
+        "roles" => "roles.assign",
+        _ => "users.manage",
+    })?
+    c.must_outrank(id)?
+    let back = "/admin/users/$id"
+
+    if action == "approve" || action == "activate" {
+        let ready = if action == "approve" { user.status == "pending" } else { user.status == "suspended" || user.status == "unverified" }
+        if !ready { return c.go(back) }
+        let _ = db.sql("UPDATE users SET status = 'active' WHERE id = ?").int(id).run()?
+        if user.status != "suspended" {
+            let _ = ask(mut c, .UserActivated(id))?
+            c.notify([id], Notice { text: "Your account is ready. Welcome!", url: "/", email: true })?
+        }
+        if action == "approve" { back = "/admin/users?status=pending" }
+    } else if action == "suspend" {
+        must_keep_an_admin(id)?
+        let _ = db.batch([
+            db.sql("UPDATE users SET status = 'suspended' WHERE id = ?").int(id),
+            db.sql("DELETE FROM sessions WHERE user_id = ?").int(id),
+        ])?
+    } else if action == "reset" {
+        if user.status != "active" { fail .User("Only active accounts can get a reset link.") }
+        let link = create_link(c, "reset", .Some(id), LinkData {}, 2 * kit.DAY)?
+        c.audit("user.reset", user.email)?
+        let title = c.t("Password reset link")
+        let note = c.tv("Send this link to {name}. It works once, for 2 days.", [("name", user.name)])
+        return show_link(mut c, title, link, note)?
+    } else if action == "delete" {
+        erase_user(mut c, id)?
+        back = "/admin/users"
+    } else {
+        let wanted = c.form().all("role").filter { r => r != "guest" && r != "member" }
+        let current = db.sql("SELECT role_id AS name FROM user_roles WHERE user_id = ?").int(id).names()?
+        for role in wanted {
+            if !kit.has(current, role) && !c.covers(role_permissions(role)?) { fail .Denied }
+        }
+        if kit.has(current, "admin") && !kit.has(wanted, "admin") { must_keep_an_admin(id)? }
+        let _ = db.batch([
+            db.sql("DELETE FROM user_roles WHERE user_id = ?").int(id),
+            db.sql("INSERT INTO user_roles SELECT ?, id FROM roles WHERE id IN (SELECT value FROM json_each(?))").int(id).text(kit.json_texts(wanted)),
+        ])?
+    }
+    c.audit("user.$action", user.email)?
+    c.flash(c.t("Saved."))
+    c.go(back)
+}
+
+// ---------- Roles ----------
+
+priv fn role_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    if c.on("GET", "/admin/roles") {
+        c.must("roles.manage")?
+        let rows: Vec<RoleCount> = db.sql("""
+            SELECT r.*, (SELECT COUNT(*) FROM user_roles ur WHERE ur.role_id = r.id) AS people FROM roles r ORDER BY r.system DESC, r.name
+            """).all()?
+        let title = c.t("Roles")
+        let list = rows.map { r =>
+            let count = ui.when(r.id != "guest" && r.id != "member", markup"<span class='meta'>${c.tn("{n} person", "{n} people", r.people)}</span>")
+            markup"<li><div><a href='/admin/roles/${r.id}'>${c.t(r.name)}</a><br><span class='meta'>${c.t(r.description)}</span></div>$count</li>"
+        }
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title, sub: ui.text(c.t("Every active account is a member. Other roles add to what members can do.")))}
+            <ul class="list">$list</ul>
+            <section><h2>${c.t("New role")}</h2>
+            <form method="post" class="stack narrow-form">
+            ${ui.field(c.t("Name"), "name", required: true, max: 60)}
+            ${ui.field(c.t("Description"), "description")}
+            <button>${c.t("Create role")}</button>
+            </form></section>
+            """)?)
+    }
+    if c.on("POST", "/admin/roles") {
+        c.must("roles.manage")?
+        let f = c.form()
+        let name = f.text("name", required: true, max: 60)?
+        let id = kit.slugify(name)
+        if db.sql("INSERT INTO roles (id, name, description) VALUES (?, ?, ?) ON CONFLICT DO NOTHING").text(id).text(name).text(f.text("description")?).run()? == 0 {
+            fail .User("There is already a role with this name.")
+        }
+        c.audit("role.create", name)?
+        return .Some(c.go("/admin/roles/$id"))
+    }
+    if c.on("GET", "/admin/roles/{role}") {
+        c.must("roles.manage")?
+        let role: Role = db.sql("SELECT * FROM roles WHERE id = ?").text(c.arg(0)).found()?
+        let granted = role_permissions(role.id)?
+        let title = c.t(role.name)
+        let custom = role.system == 0
+        let delete = ui.when(custom && c.covers(granted), ui.action("/admin/roles/${role.id}/delete", c.t("Delete role"), kind: "danger",
+            confirm: c.t("Delete this role? People who have it lose its permissions.")))
+        let note = ui.when(custom, markup"<p>${c.t("People with this role can also do everything that members can.")}</p>")
+        let body = if role.id == "admin" { markup"<p>${c.t("Administrators can do everything. This cannot be changed.")}</p>" } else {
+            markup"<form method='post' class='stack'>${ui.permission_picker(c, granted)}<button>${c.t("Save permissions")}</button></form>"
+        }
+        return .Some(ui.admin_page(mut c, title, markup"${ui.heading(title, sub: ui.text(c.t(role.description)), actions: delete)}$note$body")?)
+    }
+    if c.on("POST", "/admin/roles/{role}") {
+        c.must("roles.manage")?
+        let role: Role = db.sql("SELECT * FROM roles WHERE id = ? AND id != 'admin'").text(c.arg(0)).found()?
+        let wanted = c.form().all("permission")
+        // Only touches what this person could see and tick: permissions they hold, from plugins that are on.
+        let editable: Vec<str> = []
+        for p in core_permissions() { if c.can(p.key) { editable.push(p.key.clone()) } }
+        for info in c.infos {
+            if c.is_on(info.id) { for p in info.permissions { if c.can(p.key) { editable.push(p.key.clone()) } } }
+        }
+        let keep = editable.filter { k => kit.has(wanted, k) }
+        let _ = db.batch([
+            db.sql("DELETE FROM role_permissions WHERE role_id = ? AND permission IN (SELECT value FROM json_each(?))").text(role.id).text(kit.json_texts(editable)),
+            db.sql("INSERT INTO role_permissions SELECT ?, value FROM json_each(?)").text(role.id).text(kit.json_texts(keep)),
+        ])?
+        c.audit("role.permissions", role.name)?
+        c.flash(c.t("Saved."))
+        return .Some(c.go("/admin/roles/${role.id}"))
+    }
+    if c.on("POST", "/admin/roles/{role}/delete") {
+        c.must("roles.manage")?
+        let role: Role = db.sql("SELECT * FROM roles WHERE id = ? AND system = 0").text(c.arg(0)).found()?
+        if !c.covers(role_permissions(role.id)?) { fail .Denied }
+        let _ = db.sql("DELETE FROM roles WHERE id = ?").text(role.id).run()?
+        c.audit("role.delete", role.name)?
+        return .Some(c.go("/admin/roles"))
+    }
+    .None
+}
+
+// ---------- Plugins, settings, files and activity ----------
+
+priv fn settings_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
+    if c.on("GET", "/admin/plugins") {
+        c.must("settings.manage")?
+        let title = c.t("Plugins")
+        let list = c.infos.map { p =>
+            let on = c.is_on(p.id)
+            let label = if on { c.t("Turn off") } else { c.t("Turn on") }
+            let toggle = ui.action("/admin/plugins/${p.id}/toggle", label, name: "on", value: if on { "0" } else { "1" })
+            markup"""
+            <li><div><strong>${c.t(p.name)}</strong> ${ui.when(on, ui.badge(c.t("On"), "good"))}<br><span class="meta">${c.t(p.description)}</span></div>
+            <div class="actions">${ui.when(on && p.settings.len() > 0, ui.link_button("/admin/plugins/${p.id}", c.t("Settings"), true))}$toggle</div></li>
+            """
+        }
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title, sub: ui.text(c.t("Turning a plugin off hides it. Its content is kept.")))}
+            <ul class="list">$list</ul>
+            """)?)
+    }
+    if c.on("POST", "/admin/plugins/{plugin}/toggle") {
+        c.must("settings.manage")?
+        let info = plugin_info(c, c.arg(0))?
+        let on = c.form().on("on")
+        save_settings([("${info.id}.enabled", setting_flag(on))])?
+        c.audit(if on { "plugin.on" } else { "plugin.off" }, info.name)?
+        return .Some(c.go("/admin/plugins"))
+    }
+    if c.on("GET", "/admin/plugins/{plugin}") {
+        c.must("settings.manage")?
+        let info = configurable(c)?
+        let title = c.t(info.name)
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title, sub: ui.text(c.t(info.description)))}
+            <form method="post" class="stack narrow-form">${ui.setting_fields(c, info.settings, "${info.id}.")}<button>${c.t("Save")}</button></form>
+            """)?)
+    }
+    if c.on("POST", "/admin/plugins/{plugin}") {
+        c.must("settings.manage")?
+        let info = configurable(c)?
+        save_settings(read_settings(c.form(), info.settings, "${info.id}.")?)?
+        c.audit("settings.save", info.name)?
+        c.flash(c.t("Saved."))
+        return .Some(c.go("/admin/plugins/${info.id}"))
+    }
+
+    if c.on("GET", "/admin/settings") {
+        c.must("settings.manage")?
+        let title = c.t("Settings")
+        let note = ui.when(!c.can_email(), markup"<p class='help'>${c.t("Email is not set up. Invitations and password resets give you a link to share instead.")}</p>")
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title)}
+            <form method="post" class="stack narrow-form">${ui.setting_fields(c, core_settings())}<button>${c.t("Save")}</button></form>
+            $note
+            """)?)
+    }
+    if c.on("POST", "/admin/settings") {
+        c.must("settings.manage")?
+        let f = c.form()
+        let values = read_settings(f, core_settings(), "")?
+        if !is_time_zone(f.text("site.tz")?) { fail .User("This time zone does not exist. Use a name such as America/Sao_Paulo.") }
+        let site = std.text.trim_bytes(f.text("site.url", max: 300)?, { b => b == '/' })
+        if !kit.is_web_address(site) || site.split("/").len() != 3 { fail .User("Enter a full web address, starting with https://") }
+        save_settings(values)?
+        c.audit("settings.save")?
+        c.flash(c.t("Saved."))
+        return .Some(c.go("/admin/settings"))
+    }
+
+    if c.on("GET", "/admin/files") {
+        c.must("files.manage")?
+        let rows: Vec<File> = paged_sql(db.sql("SELECT * FROM files ORDER BY created_at DESC LIMIT ? OFFSET ?"), c.page_number()).all()?
+        let more = ui.has_more(mut rows)
+        let title = c.t("Files")
+        let uploader = ui.when(c.can("files.upload"), markup"<div class='uploader' data-uploader data-error='${c.t("Upload failed")}'><input type='file' aria-label='${c.t("Upload a file")}'></div>")
+        let list = rows.map { f =>
+            let url = f.url()
+            let image = ui.when(f.mime.starts_with("image/"), markup"<img src='$url' alt='' loading='lazy'>")
+            let delete = ui.action("/admin/files/${f.id}/delete", c.t("Delete"), kind: "link", confirm: c.t("Delete this file? Pages that use it will show a gap."))
+            markup"""
+            <li><div class="file">$image<div><a href="$url">${f.name}</a><br><span class="meta">$url · ${(f.size + 1023) / 1024} KB · ${ui.date(c, f.created_at)}</span></div></div>$delete</li>
+            """
+        }
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title)}
+            $uploader
+            ${ui.when(rows.len() == 0, ui.empty(c.t("Nothing uploaded yet.")))}
+            <ul class="list">$list</ul>
+            ${ui.pager(c, more)}
+            """)?)
+    }
+    if c.on("POST", "/admin/files/{key}/delete") {
+        c.must("files.manage")?
+        delete_file(c.arg(0))?
+        c.audit("file.delete", c.arg(0))?
+        return .Some(c.go("/admin/files"))
+    }
+
+    if c.on("GET", "/admin/audit") {
+        c.must("audit.view")?
+        let rows: Vec<AuditRow> = paged_sql(db.sql("""
+            SELECT a.*, u.name FROM audit_log a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT ? OFFSET ?
+            """), c.page_number()).all()?
+        let more = ui.has_more(mut rows)
+        let title = c.t("Activity")
+        let lines = rows.map { a =>
+            markup"<tr><td>${ui.date_time(c, a.created_at)}</td><td>${ui.person(c, a.name)}</td><td><code>${a.action}</code></td><td>${a.target}</td></tr>"
+        }
+        return .Some(ui.admin_page(mut c, title, markup"""
+            ${ui.heading(title, sub: ui.text(c.t("The last 12 months of administrative actions.")))}
+            ${ui.table([c.t("When"), c.t("Who"), c.t("Action"), c.t("Item")], lines)}
+            ${ui.pager(c, more)}
+            """)?)
+    }
+    .None
+}

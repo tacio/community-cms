@@ -1,0 +1,591 @@
+/// Discussions in categories, with private areas, notifications and moderation.
+namespace forum
+
+/// `access` says who may enter: "guest" (everyone), "member", or any other role.
+@derive(std.Json)
+priv struct Category {
+    id: i64 = 0
+    name: str = ""
+    description: str = ""
+    position: i64 = 0
+    access: str = "guest"
+    topics: i64 = 0
+    /// 1 when this visitor may enter.
+    ok: i64 = 0
+}
+@derive(std.Json)
+priv struct Topic {
+    id: i64
+    category_id: i64
+    title: str
+    pinned: i64
+    locked: i64
+    last_post_at: i64
+    replies: i64
+    author: Option<str>
+    category: str
+    access: str
+    ok: i64 = 0
+}
+@derive(std.Json)
+priv struct Post {
+    id: i64
+    topic_id: i64
+    user_id: i64
+    body: str
+    created_at: i64
+    edited_at: Option<i64>
+    deleted: i64
+    name: Option<str> = .None
+}
+@derive(std.Json)
+priv struct Report {
+    post_id: i64
+    topic_id: i64
+    reason: str
+    created_at: i64
+    body: str
+    title: str
+    author: Option<str>
+    reporter: Option<str>
+}
+@derive(std.Json)
+priv struct Found { id: i64, title: str, post: i64, body: str }
+@derive(std.Json)
+priv struct RoleName { id: str, name: str }
+
+priv const TOPIC: str = "SELECT t.*, u.name AS author, c.name AS category, c.access FROM forum_topics t JOIN forum_categories c ON c.id = t.category_id LEFT JOIN users u ON u.id = t.user_id"
+
+/// SQL that is true when the visitor may enter the category. `param` holds what `access` answers.
+priv fn allowed(param: str, column: str = "c.access") -> str {
+    "($param = '*' OR $column IN (SELECT value FROM json_each(iif($param = '*', '[]', $param))))"
+}
+/// The visitor's roles, or "*" for a moderator, who may enter everywhere.
+priv fn access(c: cms.Ctx) -> str {
+    if c.can("forum.moderate") { "*" } else if c.can("forum.view") { kit.json_texts(c.roles) } else { "[]" }
+}
+
+priv fn load_category(c: cms.Ctx, id: i64) -> Category needs { cms.Host } fails { cms.Stop } {
+    let cat: Category = db.sql("SELECT c.*, ${allowed("?2")} AS ok FROM forum_categories c WHERE c.id = ?1").int(id).text(access(c)).found()?
+    if cat.ok == 0 { fail .Denied }
+    cat
+}
+priv fn load_topic(c: cms.Ctx, id: i64) -> Topic needs { cms.Host } fails { cms.Stop } {
+    let t: Topic = db.sql("SELECT x.*, ${allowed("?2", "x.access")} AS ok FROM ($TOPIC WHERE t.id = ?1) x").int(id).text(access(c)).found()?
+    if t.ok == 0 { fail .Denied }
+    t
+}
+priv fn load_post(c: cms.Ctx) -> Post needs { cms.Host } fails { cms.Stop } {
+    db.sql("SELECT * FROM forum_posts WHERE id = ? AND deleted = 0").int(c.id()).found()?
+}
+
+/// The visitor, when they may write now.
+priv fn must_post(c: cms.Ctx) -> i64 needs { cms.Host } fails { cms.Stop } {
+    let user = c.must_login()?
+    c.must("forum.post")?
+    if c.limited("forum:$user", 30, kit.HOUR)? { fail .User("You are posting too fast. Wait a few minutes.") }
+    user
+}
+/// Only the author and the moderators change a message.
+priv fn must_own(c: cms.Ctx, p: Post, t: Topic) fails { cms.Stop } {
+    let user = c.must_login()?
+    if !c.can("forum.moderate") && (p.user_id != user || t.locked == 1 || !c.can("forum.post")) { fail .Denied }
+}
+
+/// Address of a post, on the right page of its topic.
+priv fn post_url(topic: i64, post: i64) -> str needs { cms.Host } fails { cms.Stop } {
+    let before = db.sql("SELECT COUNT(*) AS n FROM forum_posts WHERE topic_id = ? AND id < ?").int(topic).int(post).count()?
+    let n = before / cms.PAGE_SIZE.to_i64() + 1
+    "/forum/t/$topic${if n > 1 { "?page=$n" } else { "" }}#p$post"
+}
+
+priv fn topic_row(c: cms.Ctx, t: Topic, show_category: bool) -> html.Html needs { cms.Host } {
+    let pinned = ui.when(t.pinned == 1, ui.badge(c.t("Pinned")))
+    let locked = ui.when(t.locked == 1, ui.badge(c.t("Closed")))
+    markup"""
+    <li><div><a href="/forum/t/${t.id}">${t.title}</a> $pinned $locked<br>
+    <span class="meta">${ui.person(c, t.author)}${if show_category { " · ${t.category}" } else { "" }} · ${ui.date_time(c, t.last_post_at)}</span></div>
+    <span class="meta">${c.tn("{n} reply", "{n} replies", t.replies)}</span></li>
+    """
+}
+
+// ---------- Reading ----------
+
+priv fn front(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let found = db.batch([
+        db.sql("SELECT c.*, (SELECT COUNT(*) FROM forum_topics t WHERE t.category_id = c.id) AS topics FROM forum_categories c WHERE ${allowed("?1")} ORDER BY c.position, c.name").text(access(c)),
+        db.sql("$TOPIC WHERE ${allowed("?1")} ORDER BY t.last_post_at DESC LIMIT 10").text(access(c)),
+    ])?
+    let categories: Vec<Category> = found.rows(0)?
+    let topics: Vec<Topic> = found.rows(1)?
+    let title = c.t("Forum")
+    let nothing = if categories.len() > 0 { ui.none() } else if c.can("forum.manage") {
+        markup"<div class='empty'>${c.t("The forum needs a category first.")} <a href='/admin/forum'>${c.t("Create one")}</a></div>"
+    } else { ui.empty(c.t("There is nothing here yet.")) }
+    let list = categories.map { cat =>
+        markup"<li><div><a href='/forum/c/${cat.id}'>${cat.name}</a><br><span class='meta'>${cat.description}</span></div><span class='meta'>${c.tn("{n} topic", "{n} topics", cat.topics)}</span></li>"
+    }
+    let recent = ui.when(topics.len() > 0,
+        markup"<section><h2>${c.t("Recent activity")}</h2><ul class='list'>${topics.map { t => topic_row(c, t, true) }}</ul></section>")
+    ui.page(mut c, title, markup"<div class='narrow'>${ui.heading(title)}$nothing<ul class='list'>$list</ul>$recent</div>")?
+}
+
+priv fn show_category(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let cat = load_category(c, c.id())?
+    let rows: Vec<Topic> = cms.paged_sql(db.sql("$TOPIC WHERE t.category_id = ? ORDER BY t.pinned DESC, t.last_post_at DESC LIMIT ? OFFSET ?").int(cat.id), c.page_number()).all()?
+    let more = ui.has_more(mut rows)
+    let start = if !c.logged_in() { ui.link_button("/login?next=/forum/c/${cat.id}", c.t("Log in to take part")) }
+        else { ui.when(c.can("forum.post"), ui.link_button("/forum/c/${cat.id}/new", c.t("New topic"))) }
+    ui.page(mut c, cat.name, markup"""
+        <div class="narrow">
+        <p class="crumbs"><a href="/forum">${c.t("Forum")}</a></p>
+        ${ui.heading(cat.name, sub: ui.text(cat.description), actions: start)}
+        ${ui.when(rows.len() == 0, ui.empty(c.t("No topics yet. Start the first one.")))}
+        <ul class="list">${rows.map { t => topic_row(c, t, false) }}</ul>
+        ${ui.pager(c, more)}
+        </div>
+        """)?
+}
+
+priv fn post_block(c: cms.Ctx, t: Topic, p: Post) -> html.Html needs { cms.Host } {
+    let gone = p.deleted == 1
+    let mod = c.can("forum.moderate")
+    let mine = p.user_id == c.user_id()
+    let edited = if p.edited_at is .Some(_) && !gone { " · ${c.t("edited")}" } else { "" }
+    let change = ui.when(mod || (mine && t.locked == 0),
+        markup"<a href='/forum/p/${p.id}/edit'>${c.t("Edit")}</a> ${ui.action("/forum/p/${p.id}/delete", c.t("Delete"), kind: "link", confirm: c.t("Delete this message?"))}")
+    let report = ui.when(!mine && !mod, markup"<a href='/forum/p/${p.id}/report'>${c.t("Report")}</a>")
+    markup"""
+    <div class="post" id="p${p.id}">
+    <p class="meta">${ui.person(c, p.name)} · <a href="/forum/t/${t.id}/p/${p.id}">${ui.date_time(c, p.created_at)}</a>$edited</p>
+    ${if gone { markup"<p class='meta'>${c.t("This message was removed.")}</p>" } else { ui.prose(p.body) }}
+    ${ui.when(c.logged_in() && !gone, markup"<div class='post-actions'>$change$report</div>")}
+    </div>
+    """
+}
+
+priv fn moderation(c: cms.Ctx, t: Topic, categories: Vec<Category>) -> html.Html {
+    let url = "/forum/t/${t.id}"
+    let pinned = t.pinned == 1
+    let locked = t.locked == 1
+    let pin = ui.action("$url/pin", if pinned { c.t("Unpin") } else { c.t("Pin to the top") }, name: "on", value: if pinned { "0" } else { "1" })
+    let lock = ui.action("$url/lock", if locked { c.t("Reopen") } else { c.t("Close topic") }, name: "on", value: if locked { "0" } else { "1" })
+    let delete = ui.action("$url/delete", c.t("Delete topic"), kind: "danger", confirm: c.t("Delete this topic and all its replies?"))
+    markup"""
+    <section class="panel"><h2>${c.t("Moderation")}</h2>
+    <div class="actions">$pin$lock$delete</div>
+    <form method="post" action="$url/move" class="filters">
+    ${ui.choices("category", "${t.category_id}", categories.map { x => ("${x.id}", x.name.clone()) }, c.t("Category"))}
+    <button class="secondary">${c.t("Move")}</button>
+    </form>
+    </section>
+    """
+}
+
+priv fn show_topic(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let t = load_topic(c, c.id())?
+    let mod = c.can("forum.moderate")
+    let found = db.batch([
+        cms.paged_sql(db.sql("SELECT p.*, u.name FROM forum_posts p LEFT JOIN users u ON u.id = p.user_id WHERE p.topic_id = ? ORDER BY p.id LIMIT ? OFFSET ?").int(t.id), c.page_number()),
+        db.sql("SELECT COUNT(*) AS n FROM forum_follows WHERE topic_id = ? AND user_id = ?").int(t.id).int(c.user_id()),
+        db.sql("SELECT * FROM forum_categories WHERE ? ORDER BY position, name").flag(mod),
+    ])?
+    let rows: Vec<Post> = found.rows(0)?
+    let more = ui.has_more(mut rows)
+    let follow_count: Option<db.Count> = found.first(1)?
+    let following = if follow_count is .Some(x) { x.n > 0 } else { false }
+    let categories: Vec<Category> = found.rows(2)?
+    let url = "/forum/t/${t.id}"
+    let follow = ui.when(c.logged_in(), ui.action("$url/follow", if following { c.t("Stop following") } else { c.t("Follow") }, name: "on", value: if following { "0" } else { "1" }))
+    let reply = if !c.logged_in() { markup"<p><a href='/login?next=$url'>${c.t("Log in to take part")}</a></p>" } else {
+        ui.when(c.can("forum.post") && (t.locked == 0 || mod), markup"""
+            <form method="post" action="$url" class="stack" id="reply">${ui.editor(c, c.t("Your reply"), "body", required: true, rows: 5)}<button>${c.t("Reply")}</button></form>
+            """)
+    }
+    ui.page(mut c, t.title, markup"""
+        <div class="narrow">
+        <p class="crumbs"><a href="/forum">${c.t("Forum")}</a> / <a href="/forum/c/${t.category_id}">${t.category}</a></p>
+        ${ui.heading(t.title, actions: follow)}
+        ${rows.map { p => post_block(c, t, p) }}
+        ${ui.pager(c, more)}
+        ${ui.when(t.locked == 1, markup"<p class='flash'>${c.t("This topic is closed.")}</p>")}
+        $reply
+        ${ui.when(mod, moderation(c, t, categories))}
+        </div>
+        """)?
+}
+
+// ---------- Writing ----------
+
+priv fn start_topic(c: cms.Ctx) -> i64 needs { cms.Host } fails { cms.Stop } {
+    let user = must_post(c)?
+    let cat = load_category(c, c.id())?
+    let f = c.form()
+    let title = f.text("title", required: true, max: 150)?
+    let body = f.body("body", true)?
+    let made: db.Id = db.sql("INSERT INTO forum_topics (category_id, user_id, title, created_at, last_post_at) VALUES (?, ?, ?, ?, ?) RETURNING id")
+        .int(cat.id).int(user).text(title).int(c.now).int(c.now).found()?
+    let _ = db.batch([
+        db.sql("INSERT INTO forum_posts (topic_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").int(made.id).int(user).text(body).int(c.now),
+        db.sql("INSERT INTO forum_follows VALUES (?, ?)").int(made.id).int(user),
+    ])?
+    made.id
+}
+
+/// Adds a reply, tells the followers, and answers its address.
+priv fn reply(c: cms.Ctx) -> str needs { cms.Host } fails { cms.Stop } {
+    let user = must_post(c)?
+    let t = load_topic(c, c.id())?
+    if t.locked == 1 && !c.can("forum.moderate") { fail .User("This topic is closed.") }
+    let body = c.form().body("body", true)?
+    let made: db.Id = db.sql("INSERT INTO forum_posts (topic_id, user_id, body, created_at) VALUES (?, ?, ?, ?) RETURNING id").int(t.id).int(user).text(body).int(c.now).found()?
+    let _ = db.batch([
+        // Keeps the counters on the topic right.
+        db.sql("""
+            UPDATE forum_topics SET replies = (SELECT COUNT(*) - 1 FROM forum_posts WHERE topic_id = ?1),
+            last_post_at = (SELECT MAX(created_at) FROM forum_posts WHERE topic_id = ?1) WHERE id = ?1
+            """).int(t.id),
+        db.sql("INSERT OR IGNORE INTO forum_follows VALUES (?, ?)").int(t.id).int(user),
+    ])?
+    // Leaves out people who lost access to a private category since they followed.
+    let followers = db.sql("""
+        SELECT user_id AS id FROM forum_follows WHERE topic_id = ?1 AND (?2 IN ('guest', 'member') OR user_id IN (
+          SELECT ur.user_id FROM user_roles ur WHERE ur.role_id = ?2
+          OR EXISTS (SELECT 1 FROM role_permissions rp WHERE rp.role_id = ur.role_id AND rp.permission IN ('*', 'forum.moderate'))))
+        """).int(t.id).text(t.access).ids()?
+    c.notify(followers, cms.Notice { text: "New reply in “{title}”", vars: [("title", t.title.clone())], url: "/forum/t/${t.id}", email: true })?
+    post_url(t.id, made.id)?
+}
+
+/// Pin, lock, move or delete a topic. Answers where to go next.
+priv fn moderate(c: cms.Ctx, action: str) -> str needs { cms.Host } fails { cms.Stop } {
+    if !kit.has(["pin", "lock", "move", "delete"], action) { fail .NotFound }
+    c.must("forum.moderate")?
+    let t = load_topic(c, c.id())?
+    let f = c.form()
+    let next = "/forum/t/${t.id}"
+    let _ = match action {
+        "delete" => {
+            next = "/forum/c/${t.category_id}"
+            db.sql("DELETE FROM forum_topics WHERE id = ?").int(t.id).run()?
+        }
+        "move" => {
+            let target = load_category(c, f.number("category")? ?? 0)?
+            db.sql("UPDATE forum_topics SET category_id = ? WHERE id = ?").int(target.id).int(t.id).run()?
+        }
+        "pin" => db.sql("UPDATE forum_topics SET pinned = ? WHERE id = ?").flag(f.on("on")).int(t.id).run()?,
+        _ => db.sql("UPDATE forum_topics SET locked = ? WHERE id = ?").flag(f.on("on")).int(t.id).run()?,
+    }
+    c.audit("forum.$action", t.title)?
+    next
+}
+
+/// Pages for a single message: /forum/p/<id>/edit, /delete and /report.
+priv fn message_routes(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    if c.on("GET", "/p/{id}/edit") {
+        let p = load_post(c)?
+        let t = load_topic(c, p.topic_id)?
+        must_own(c, p, t)?
+        let title = c.t("Edit")
+        return ui.page(mut c, title, markup"""
+            <div class="narrow">${ui.heading(title, sub: ui.text(t.title))}
+            <form method="post" class="stack">${ui.editor(c, c.t("Message"), "body", value: p.body.clone(), required: true)}<button>${c.t("Save")}</button></form>
+            </div>
+            """)?
+    }
+    if c.on("POST", "/p/{id}/edit") {
+        let p = load_post(c)?
+        let t = load_topic(c, p.topic_id)?
+        must_own(c, p, t)?
+        let _ = db.sql("UPDATE forum_posts SET body = ?, edited_at = ? WHERE id = ?").text(c.form().body("body", true)?).int(c.now).int(p.id).run()?
+        if p.user_id != c.user_id() { c.audit("forum.edit", t.title)? }
+        return c.go(post_url(t.id, p.id)?)
+    }
+    if c.on("POST", "/p/{id}/delete") {
+        let p = load_post(c)?
+        let t = load_topic(c, p.topic_id)?
+        must_own(c, p, t)?
+        // Leaves a mark in the discussion, but the text is gone.
+        let _ = db.batch([
+            db.sql("UPDATE forum_posts SET deleted = 1, body = '' WHERE id = ?").int(p.id),
+            db.sql("DELETE FROM forum_reports WHERE post_id = ?").int(p.id),
+        ])?
+        if p.user_id != c.user_id() { c.audit("forum.remove", t.title)? }
+        return c.go(post_url(t.id, p.id)?)
+    }
+    if c.on("GET", "/p/{id}/report") {
+        let _ = c.must_login()?
+        let p = load_post(c)?
+        let _ = load_topic(c, p.topic_id)?
+        let title = c.t("Report")
+        return ui.page(mut c, title, markup"""
+            <div class="narrow">
+            ${ui.heading(c.t("Report a message"), sub: ui.text(c.t("Only the moderators see this.")))}
+            <blockquote>${kit.excerpt(p.body)}</blockquote>
+            <form method="post" class="stack">${ui.field(c.t("What is wrong?"), "reason", required: true)}<button>${c.t("Send report")}</button></form>
+            </div>
+            """)?
+    }
+    if c.on("POST", "/p/{id}/report") {
+        let user = c.must_login()?
+        let p = load_post(c)?
+        let t = load_topic(c, p.topic_id)?
+        if c.limited("report:$user", 10, kit.DAY)? { fail .User(cms.TOO_MANY) }
+        let _ = db.sql("INSERT OR REPLACE INTO forum_reports VALUES (?, ?, ?, ?)").int(p.id).int(user).text(c.form().text("reason", required: true)?).int(c.now).run()?
+        c.notify(cms.users_who("forum.moderate")?, cms.Notice { text: "A message was reported in “{title}”", vars: [("title", t.title.clone())], url: "/admin/forum/reports" })?
+        c.flash(c.t("Thank you. The moderators will look at it."))
+        return c.go(post_url(t.id, p.id)?)
+    }
+    fail .NotFound
+}
+
+// ---------- Administration ----------
+
+priv fn special_roles() -> Vec<RoleName> needs { cms.Host } fails { cms.Stop } {
+    db.sql("SELECT id, name FROM roles WHERE id NOT IN ('guest', 'member') ORDER BY name").all()?
+}
+
+priv fn category_form(c: cms.Ctx, cat: Category, roles: Vec<RoleName>) -> html.Html {
+    let who: Vec<(str, str)> = [("guest", c.t("Everyone")), ("member", c.t("Members"))]
+    for r in roles { who.push((r.id.clone(), c.tv("Only the role {role}", [("role", r.name.clone())]))) }
+    markup"""
+    <form method="post" action="${if cat.id == 0 { "/admin/forum" } else { "/admin/forum/${cat.id}" }}" class="stack narrow-form">
+    ${ui.field(c.t("Name"), "name", value: cat.name.clone(), required: true, max: 80)}
+    ${ui.field(c.t("Description"), "description", value: cat.description.clone())}
+    ${ui.select(c.t("Who can see and post"), "access", cat.access, who, c.t("Moderators can always see every category."))}
+    ${ui.field(c.t("Position"), "position", kind: "number", value: "${cat.position}", least: .Some(0))}
+    <button>${c.t("Save")}</button>
+    </form>
+    """
+}
+
+/// Saves the form. 0 makes a new category.
+priv fn save_category(c: cms.Ctx, id: i64) needs { cms.Host } fails { cms.Stop } {
+    c.must("forum.manage")?
+    let f = c.form()
+    let name = f.text("name", required: true, max: 80)?
+    let who: Vec<str> = ["guest", "member"]
+    for r in special_roles()? { who.push(r.id.clone()) }
+    let sql = if id == 0 { "INSERT INTO forum_categories (name, description, position, access) VALUES (?, ?, ?, ?)" } else {
+        "UPDATE forum_categories SET name = ?, description = ?, position = ?, access = ? WHERE id = ?"
+    }
+    let q = db.sql(sql).text(name).text(f.text("description")?).int(f.number("position")? ?? 0).text(f.one_of("access", who))
+    let _ = if id == 0 { q.run()? } else { q.int(id).run()? }
+    c.audit("forum.category", name)?
+}
+
+priv fn reports(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let rows: Vec<Report> = db.sql("""
+        SELECT r.*, p.body, p.topic_id, t.title, a.name AS author, u.name AS reporter FROM forum_reports r JOIN forum_posts p ON p.id = r.post_id
+        JOIN forum_topics t ON t.id = p.topic_id LEFT JOIN users a ON a.id = p.user_id LEFT JOIN users u ON u.id = r.user_id ORDER BY r.created_at DESC LIMIT 100
+        """).all()?
+    let title = c.t("Reported posts")
+    let list = rows.map { r =>
+        let remove = ui.action("/forum/p/${r.post_id}/delete", c.t("Remove message"), kind: "danger")
+        let dismiss = ui.action("/admin/forum/reports/${r.post_id}/dismiss", c.t("Dismiss"))
+        markup"""
+        <div class="post">
+        <p><strong>${r.reason}</strong> <span class="meta">${ui.person(c, r.reporter)} · ${ui.date_time(c, r.created_at)}</span></p>
+        <blockquote>${kit.excerpt(r.body, 400)}</blockquote>
+        <p class="meta">${ui.person(c, r.author)} · <a href="/forum/t/${r.topic_id}/p/${r.post_id}">${r.title}</a></p>
+        <div class="actions">$remove$dismiss</div>
+        </div>
+        """
+    }
+    ui.admin_page(mut c, title, markup"${ui.heading(title)}${ui.when(rows.len() == 0, ui.empty(c.t("No reports.")))}$list")?
+}
+
+pub layer Forum: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "forum"
+            name: "Forum"
+            description: "Discussions in categories, with private areas, notifications and moderation."
+            permissions: [
+                cms.Permission { key: "forum.view", label: "Read the forum", roles: ["guest", "member"] },
+                cms.Permission { key: "forum.post", label: "Start topics and reply", roles: ["member"] },
+                cms.Permission { key: "forum.moderate", label: "Moderate: pin, close, move, edit and delete anything", roles: ["moderator"] },
+                cms.Permission { key: "forum.manage", label: "Create and edit categories", roles: ["moderator"] },
+            ]
+            nav: [cms.NavItem { href: "/forum", label: "Forum", permission: "forum.view" }]
+            admin_nav: [
+                cms.NavItem { href: "/admin/forum", label: "Forum categories", permission: "forum.manage" },
+                cms.NavItem { href: "/admin/forum/reports", label: "Reported posts", permission: "forum.moderate" },
+            ]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE forum_categories (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT NOT NULL, position INTEGER NOT NULL, access TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE forum_topics (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL REFERENCES forum_categories(id), user_id INTEGER NOT NULL,
+                  title TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0,
+                  created_at INTEGER NOT NULL, last_post_at INTEGER NOT NULL, replies INTEGER NOT NULL DEFAULT 0
+                )
+                """,
+                "CREATE INDEX forum_topics_list ON forum_topics(category_id, pinned DESC, last_post_at DESC)",
+                "CREATE INDEX forum_topics_recent ON forum_topics(last_post_at)",
+                """
+                CREATE TABLE forum_posts (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER NOT NULL REFERENCES forum_topics(id) ON DELETE CASCADE,
+                  user_id INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, edited_at INTEGER, deleted INTEGER NOT NULL DEFAULT 0
+                )
+                """,
+                "CREATE INDEX forum_posts_topic ON forum_posts(topic_id)",
+                """
+                CREATE TABLE forum_follows (
+                  topic_id INTEGER NOT NULL REFERENCES forum_topics(id) ON DELETE CASCADE, user_id INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id)
+                ) WITHOUT ROWID
+                """,
+                """
+                CREATE TABLE forum_reports (
+                  post_id INTEGER NOT NULL REFERENCES forum_posts(id) ON DELETE CASCADE, user_id INTEGER NOT NULL, reason TEXT NOT NULL,
+                  created_at INTEGER NOT NULL, PRIMARY KEY (post_id, user_id)
+                ) WITHOUT ROWID
+                """,
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        c.must("forum.view")?
+        if c.on("GET", "/") { return front(mut c)? }
+        if c.on("GET", "/c/{id}") { return show_category(mut c)? }
+        if c.on("GET", "/c/{id}/new") {
+            let _ = c.must_login()?
+            c.must("forum.post")?
+            let cat = load_category(c, c.id())?
+            let title = c.t("New topic")
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                <p class="crumbs"><a href="/forum">${c.t("Forum")}</a> / <a href="/forum/c/${cat.id}">${cat.name}</a></p>
+                ${ui.heading(title)}
+                <form method="post" class="stack">
+                ${ui.field(c.t("Title"), "title", required: true, max: 150)}
+                ${ui.editor(c, c.t("Message"), "body", required: true)}
+                <button>${c.t("Post topic")}</button>
+                </form>
+                </div>
+                """)?
+        }
+        if c.on("POST", "/c/{id}/new") { return c.go("/forum/t/${start_topic(c)?}") }
+        if c.on("GET", "/t/{id}") { return show_topic(mut c)? }
+        if c.on("POST", "/t/{id}") { return c.go(reply(c)?) }
+        if c.on("GET", "/t/{id}/p/{id}") { return c.go(post_url(c.id(), c.id(1))?) }
+        if c.on("POST", "/t/{id}/follow") {
+            let user = c.must_login()?
+            let t = load_topic(c, c.id())?
+            let sql = if c.form().on("on") { "INSERT OR IGNORE INTO forum_follows VALUES (?, ?)" } else { "DELETE FROM forum_follows WHERE topic_id = ? AND user_id = ?" }
+            let _ = db.sql(sql).int(t.id).int(user).run()?
+            return c.go("/forum/t/${t.id}")
+        }
+        if c.on("POST", "/t/{id}/{action}") { return c.go(moderate(c, c.arg(1))?) }
+        message_routes(mut c)?
+    }
+
+    fn admin(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if c.on("GET", "/reports") {
+            c.must("forum.moderate")?
+            return reports(mut c)?
+        }
+        if c.on("POST", "/reports/{id}/dismiss") {
+            c.must("forum.moderate")?
+            let _ = db.sql("DELETE FROM forum_reports WHERE post_id = ?").int(c.id()).run()?
+            return c.go("/admin/forum/reports")
+        }
+        c.must("forum.manage")?
+        if c.on("GET", "/") {
+            let rows: Vec<Category> = db.sql("SELECT * FROM forum_categories ORDER BY position, name").all()?
+            let roles = special_roles()?
+            let title = c.t("Forum categories")
+            let list = rows.map { cat =>
+                let who = if cat.access == "guest" { c.t("Everyone") } else if cat.access == "member" { c.t("Members") } else { cat.access.clone() }
+                for r in roles { if r.id == cat.access { who = r.name.clone() } }
+                markup"<li><div><a href='/admin/forum/${cat.id}'>${cat.name}</a><br><span class='meta'>${cat.description}</span></div><span class='meta'>$who</span></li>"
+            }
+            return ui.admin_page(mut c, title, markup"""
+                ${ui.heading(title)}
+                <ul class="list">$list</ul>
+                <section><h2>${c.t("New category")}</h2>${category_form(c, Category {}, roles)}</section>
+                """)?
+        }
+        if c.on("POST", "/") {
+            save_category(c, 0)?
+            return c.go("/admin/forum")
+        }
+        if c.on("GET", "/{id}") {
+            let cat: Category = db.sql("SELECT * FROM forum_categories WHERE id = ?").int(c.id()).found()?
+            let delete = ui.action("/admin/forum/${cat.id}/delete", c.t("Delete"), kind: "danger", confirm: c.t("Delete this category?"))
+            return ui.admin_page(mut c, cat.name, markup"${ui.heading(cat.name, actions: delete)}${category_form(c, cat, special_roles()?)}")?
+        }
+        if c.on("POST", "/{id}") {
+            save_category(c, c.id())?
+            return c.go("/admin/forum")
+        }
+        if c.on("POST", "/{id}/delete") {
+            let gone = db.sql("DELETE FROM forum_categories WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM forum_topics WHERE category_id = ?1)").int(c.id()).run()?
+            if gone == 0 { fail .User("Move or delete the topics in this category first.") }
+            return c.go("/admin/forum")
+        }
+        fail .NotFound
+    }
+
+    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
+        let rows: Vec<Topic> = db.sql("$TOPIC WHERE ${allowed("?1")} ORDER BY t.last_post_at DESC LIMIT 5").text(access(c)).all()?
+        if rows.len() == 0 { return .None }
+        .Some(markup"<section class='block'><h2><a href='/forum'>${c.t("In the forum")}</a></h2><ul class='list'>${rows.map { t => topic_row(c, t, true) }}</ul></section>")
+    }
+
+    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Found> = db.sql("""
+            SELECT t.id, t.title, p.id AS post, p.body FROM forum_posts p JOIN forum_topics t ON t.id = p.topic_id JOIN forum_categories c ON c.id = t.category_id
+            WHERE ${allowed("?1")} AND p.deleted = 0 AND (instr(lower(p.body), lower(?2)) OR instr(lower(t.title), lower(?2))) GROUP BY t.id ORDER BY t.last_post_at DESC LIMIT 10
+            """).text(access(c)).text(query).all()?
+        rows.map { r => cms.Hit { title: r.title.clone(), url: "/forum/t/${r.id}/p/${r.post}", kind: "Forum", excerpt: kit.excerpt(r.body) } }
+    }
+
+    fn todo(c: cms.Ctx) -> Vec<cms.Todo> fails { cms.Stop } {
+        if !c.can("forum.moderate") { return [] }
+        [cms.Todo { label: "Reported posts", count: db.sql("SELECT COUNT(DISTINCT post_id) AS n FROM forum_reports").count()?, href: "/admin/forum/reports" }]
+    }
+
+    fn user_deleted(c: cms.Ctx, user: i64) fails { cms.Stop } {
+        let _ = db.batch([
+            db.sql("DELETE FROM forum_follows WHERE user_id = ?").int(user),
+            db.sql("DELETE FROM forum_reports WHERE user_id = ?").int(user),
+        ])?
+    }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("Forum", "Fórum"),
+        ("Discussions in categories, with private areas, notifications and moderation.", "Conversas em categorias, com áreas privadas, notificações e moderação."),
+        ("Read the forum", "Ler o fórum"), ("Start topics and reply", "Criar tópicos e responder"),
+        ("Moderate: pin, close, move, edit and delete anything", "Moderar: fixar, fechar, mover, editar e excluir qualquer coisa"),
+        ("Create and edit categories", "Criar e editar categorias"), ("Forum categories", "Categorias do fórum"),
+        ("Reported posts", "Mensagens denunciadas"), ("Pinned", "Fixado"), ("Closed", "Fechado"), ("{n} reply", "{n} resposta"),
+        ("{n} replies", "{n} respostas"), ("{n} topic", "{n} tópico"), ("{n} topics", "{n} tópicos"),
+        ("The forum needs a category first.", "O fórum precisa de uma categoria primeiro."), ("Create one", "Criar uma"),
+        ("Recent activity", "Atividade recente"), ("New topic", "Novo tópico"), ("Log in to take part", "Entre para participar"),
+        ("No topics yet. Start the first one.", "Nenhum tópico ainda. Comece o primeiro."), ("Post topic", "Publicar tópico"), ("Follow", "Seguir"),
+        ("Stop following", "Deixar de seguir"), ("edited", "editada"), ("This message was removed.", "Esta mensagem foi removida."),
+        ("Delete this message?", "Excluir esta mensagem?"), ("Report", "Denunciar"), ("This topic is closed.", "Este tópico está fechado."),
+        ("Your reply", "Sua resposta"), ("Reply", "Responder"), ("Moderation", "Moderação"), ("Unpin", "Desafixar"),
+        ("Pin to the top", "Fixar no topo"), ("Reopen", "Reabrir"), ("Close topic", "Fechar tópico"), ("Delete topic", "Excluir tópico"),
+        ("Delete this topic and all its replies?", "Excluir este tópico e todas as respostas?"), ("Category", "Categoria"), ("Move", "Mover"),
+        ("New reply in “{title}”", "Nova resposta em “{title}”"), ("Report a message", "Denunciar uma mensagem"),
+        ("Only the moderators see this.", "Só a moderação vê isto."), ("What is wrong?", "O que há de errado?"), ("Send report", "Enviar denúncia"),
+        ("A message was reported in “{title}”", "Uma mensagem foi denunciada em “{title}”"),
+        ("Thank you. The moderators will look at it.", "Obrigado. A moderação vai analisar."), ("No reports.", "Nenhuma denúncia."),
+        ("Remove message", "Remover mensagem"), ("Dismiss", "Descartar"), ("Who can see and post", "Quem pode ver e publicar"),
+        ("Moderators can always see every category.", "A moderação sempre vê todas as categorias."), ("Only the role {role}", "Só o papel {role}"),
+        ("Position", "Posição"), ("New category", "Nova categoria"), ("Delete this category?", "Excluir esta categoria?"),
+        ("Move or delete the topics in this category first.", "Mova ou exclua antes os tópicos desta categoria."), ("In the forum", "No fórum"),
+    ]
+}

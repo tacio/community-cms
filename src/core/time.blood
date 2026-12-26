@@ -1,0 +1,26 @@
+/// Dates as people see them, in the language and time zone of the site.
+namespace cms
+
+pub fn Ctx.date(c: Ctx, ms: i64) -> str needs { Host } { format_date("date", c.locale, c.tz, ms) }
+pub fn Ctx.date_time(c: Ctx, ms: i64) -> str needs { Host } { format_date("dateTime", c.locale, c.tz, ms) }
+pub fn Ctx.long_date(c: Ctx, ms: i64) -> str needs { Host } { format_date("long", c.locale, c.tz, ms) }
+pub fn Ctx.time(c: Ctx, ms: i64) -> str needs { Host } { format_date("time", c.locale, c.tz, ms) }
+pub fn Ctx.month(c: Ctx, ms: i64) -> str needs { Host } { format_date("month", c.locale, c.tz, ms) }
+pub fn Ctx.day(c: Ctx, ms: i64) -> str needs { Host } { format_date("day", c.locale, c.tz, ms) }
+
+/// "2026-05-01T19:30" in the site's time zone, as a date field expects.
+pub fn Ctx.to_local(c: Ctx, ms: i64) -> str needs { Host } { format_date("local", "en", c.tz, ms) }
+
+/// Reads what a date field sends as a moment in the site's time zone.
+pub fn Ctx.from_local(c: Ctx, text: str) -> Option<i64> needs { Host } {
+    let .Some(wall) = kit.wall_ms(text) else { return .None }
+    // The second pass settles times close to a daylight saving change.
+    let guess = wall - c.offset(wall)
+    .Some(wall - c.offset(guess))
+}
+
+/// How far the site's clocks are ahead of UTC at a moment.
+priv fn Ctx.offset(c: Ctx, ms: i64) -> i64 needs { Host } {
+    let minute = ms - ms % 60_000
+    (kit.wall_ms(c.to_local(minute)) ?? minute) - minute
+}

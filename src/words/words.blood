@@ -1,0 +1,4 @@
+namespace words
+
+/// The core texts in a language. To add a language, list it here and in `cms.locales`.
+pub fn core(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }

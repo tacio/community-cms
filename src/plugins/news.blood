@@ -1,0 +1,286 @@
+/// Announcements, with comments, a notification to members and an RSS feed.
+namespace news
+
+@derive(std.Json)
+priv struct Post {
+    id: i64 = 0
+    slug: str = ""
+    title: str = ""
+    body: str = ""
+    cover: str = ""
+    published_at: Option<i64> = .None
+    members_only: i64 = 0
+    user_id: Option<i64> = .None
+    author: Option<str> = .None
+}
+@derive(std.Json)
+priv struct Comment { id: i64, user_id: i64, body: str, created_at: i64, name: Option<str> }
+
+priv const SELECT: str = "SELECT p.*, u.name AS author FROM news p LEFT JOIN users u ON u.id = p.user_id"
+/// ?1 is the current time, ?2 is 1 for members.
+priv const VISIBLE: str = "p.published_at <= ?1 AND p.members_only <= ?2"
+
+priv fn date_or_draft(c: cms.Ctx, p: Post) -> html.Html needs { cms.Host } {
+    if p.published_at is .Some(at) { ui.date(c, at) } else { ui.badge(c.t("Draft"), "warn") }
+}
+
+priv fn item(c: cms.Ctx, p: Post) -> html.Html needs { cms.Host } {
+    let cover = ui.when(!p.cover.is_empty(), markup"<a href='/news/${p.slug}' tabindex='-1' aria-hidden='true'><img src='${p.cover}' alt='' loading='lazy'></a>")
+    markup"""
+    <article class="news-item">$cover<div>
+    <h3><a href="/news/${p.slug}">${p.title}</a></h3>
+    <p class="meta">${date_or_draft(c, p)}</p>
+    <p>${kit.excerpt(p.body)}</p>
+    </div></article>
+    """
+}
+
+priv fn form(c: cms.Ctx, p: Post) -> html.Html {
+    let new = p.id == 0
+    markup"""
+    <form method="post" class="stack">
+    ${ui.field(c.t("Title"), "title", value: p.title.clone(), required: true)}
+    ${ui.editor(c, c.t("Text"), "body", value: p.body.clone(), required: true, rows: 14)}
+    ${ui.image_field(c, c.t("Cover image"), "cover", p.cover)}
+    ${ui.audience(c, p.members_only)}
+    ${ui.check(c.t("Published"), "published", new || p.published_at is .Some(_))}
+    ${ui.when(p.published_at is .None, ui.check(c.t("Notify all members"), "notify", false))}
+    <button>${c.t("Save")}</button>
+    </form>
+    """
+}
+
+/// Saves the form over `old`, or as a new post when it has no id. Answers the address.
+priv fn save(c: cms.Ctx, old: Post) -> str needs { cms.Host } fails { cms.Stop } {
+    let f = c.form()
+    let title = f.text("title", required: true)?
+    let body = f.body("body", true)?
+    let cover = f.image("cover")?
+    let published: Option<i64> = if !f.on("published") { .None } else { .Some(old.published_at ?? c.now) }
+    let slug = if old.id == 0 { db.unique_slug("news", title)? } else { old.slug.clone() }
+    let sql = if old.id == 0 {
+        "INSERT INTO news (title, body, cover, published_at, members_only, slug, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    } else {
+        "UPDATE news SET title = ?, body = ?, cover = ?, published_at = ?, members_only = ? WHERE id = ?"
+    }
+    let q = db.sql(sql).text(title).text(body).text(cover).opt_int(published).flag(f.on("members_only"))
+    let _ = if old.id == 0 { q.text(slug).int(c.user_id()).run()? } else { q.int(old.id).run()? }
+    c.audit("news.save", title)?
+    if published is .Some(_) && old.published_at is .None && f.on("notify") {
+        c.notify(cms.everyone()?, cms.Notice { text: "News: {title}", vars: [("title", title)], url: "/news/$slug", email: true })?
+    }
+    slug
+}
+
+/// The post at this address, if the visitor may see it.
+priv fn load(c: cms.Ctx) -> Post needs { cms.Host } fails { cms.Stop } {
+    let p: Post = db.sql("$SELECT WHERE p.slug = ?").text(c.arg(0)).found()?
+    if !c.can("news.manage") {
+        let since = p.published_at ?? c.now + 1
+        if since > c.now { fail .NotFound }
+        if p.members_only == 1 && !c.logged_in() { fail .Denied }
+    }
+    p
+}
+
+priv fn comments(c: cms.Ctx, p: Post) -> html.Html needs { cms.Host } fails { cms.Stop } {
+    let rows: Vec<Comment> = db.sql("SELECT m.*, u.name FROM news_comments m LEFT JOIN users u ON u.id = m.user_id WHERE m.news_id = ? ORDER BY m.id LIMIT 300")
+        .int(p.id).all()?
+    let list = rows.map { m =>
+        let delete = ui.when(m.user_id == c.user_id() || c.can("news.moderate"),
+            markup" · ${ui.action("/news/${p.slug}/comments/${m.id}/delete", c.t("Delete"), kind: "link", confirm: c.t("Delete this comment?"))}")
+        markup"""
+        <div class="post"><div class="meta">${ui.person(c, m.name)} · ${ui.date_time(c, m.created_at)}$delete</div>${ui.prose(m.body)}</div>
+        """
+    }
+    let write = if !c.logged_in() { markup"<p><a href='/login?next=${kit.url_part(c.req.path)}'>${c.t("Log in to comment")}</a></p>" }
+        else if !c.can("news.comment") { ui.none() } else {
+            markup"""
+            <form method="post" action="/news/${p.slug}/comments" class="stack">
+            ${ui.text_area(c.t("Your comment"), "body", required: true)}
+            <button>${c.t("Comment")}</button>
+            </form>
+            """
+        }
+    markup"""
+    <section id="comments"><h2>${c.t("Comments")}</h2>
+    ${ui.when(rows.len() == 0, markup"<p class='meta'>${c.t("No comments yet.")}</p>")}
+    $list
+    $write
+    </section>
+    """
+}
+
+/// The feed that news readers and other sites follow. Only public news.
+priv fn feed(c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
+    let rows: Vec<Post> = db.sql("$SELECT WHERE $VISIBLE ORDER BY p.published_at DESC LIMIT 20").int(c.now).int(0).all()?
+    let origin = xml(c.req.origin)
+    let out = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>${xml(c.setting("site.name"))}</title><link>$origin/news</link><description>${xml(c.setting("site.tagline"))}</description>
+
+        """
+    for p in rows {
+        out.push("<item><title>${xml(p.title)}</title><link>$origin/news/${p.slug}</link><guid>$origin/news/${p.slug}</guid>")
+        out.push("<pubDate>${kit.rfc822(p.published_at ?? 0)}</pubDate><description>${xml(kit.excerpt(p.body, 400))}</description></item>\n")
+    }
+    out.push("</channel></rss>")
+    cms.text_reply("application/rss+xml; charset=utf-8", move out)
+}
+
+/// Text for XML, without the control characters that XML forbids.
+priv fn xml(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch == '<' { out.push("&lt;") }
+        else if ch == '>' { out.push("&gt;") }
+        else if ch == '&' { out.push("&amp;") }
+        else if ch == '"' { out.push("&quot;") }
+        else if ch >= ' ' || ch == '\n' || ch == '\t' { out.push_char(ch) }
+    }
+    out
+}
+
+pub layer News: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "news"
+            name: "News"
+            description: "Announcements with comments, a notification to members and an RSS feed."
+            permissions: [
+                cms.Permission { key: "news.manage", label: "Publish news", roles: ["editor"] },
+                cms.Permission { key: "news.comment", label: "Comment on news", roles: ["member"] },
+                cms.Permission { key: "news.moderate", label: "Delete any comment", roles: ["moderator", "editor"] },
+            ]
+            settings: [cms.Setting { key: "comments", label: "Allow comments", kind: .Bool, default: "1" }]
+            nav: [cms.NavItem { href: "/news", label: "News" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE news (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL, cover TEXT NOT NULL,
+                  published_at INTEGER, members_only INTEGER NOT NULL, user_id INTEGER
+                )
+                """,
+                "CREATE INDEX news_date ON news(published_at)",
+                """
+                CREATE TABLE news_comments (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, news_id INTEGER NOT NULL REFERENCES news(id) ON DELETE CASCADE,
+                  user_id INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL
+                )
+                """,
+                "CREATE INDEX news_comments_news ON news_comments(news_id)",
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        let editor = c.can("news.manage")
+        if c.on("GET", "/") {
+            let q = db.sql("$SELECT WHERE ($VISIBLE) OR ?3 ORDER BY p.published_at IS NULL DESC, p.published_at DESC LIMIT ?4 OFFSET ?5")
+                .int(c.now).flag(c.logged_in()).flag(editor)
+            let rows: Vec<Post> = cms.paged_sql(q, c.page_number()).all()?
+            let more = ui.has_more(mut rows)
+            let title = c.t("News")
+            return ui.page(mut c, title, markup"""
+                <div class="narrow">
+                ${ui.heading(title, actions: ui.when(editor, ui.link_button("/news/new", c.t("Write news"))))}
+                ${ui.when(rows.len() == 0, ui.empty(c.t("No news yet.")))}
+                ${rows.map { p => item(c, p) }}
+                ${ui.pager(c, more)}
+                <p class="meta"><a href="/news/feed.xml">RSS</a></p>
+                </div>
+                """)?
+        }
+        if c.on("GET", "/feed.xml") { return feed(c)? }
+        if c.on("GET", "/new") {
+            c.must("news.manage")?
+            let title = c.t("Write news")
+            return ui.page(mut c, title, markup"<div class='narrow'>${ui.heading(title)}${form(c, Post {})}</div>")?
+        }
+        if c.on("POST", "/new") {
+            c.must("news.manage")?
+            return c.go("/news/${save(c, Post {})?}")
+        }
+
+        if c.on("GET", "/{slug}") {
+            let p = load(c)?
+            let sub = markup"${date_or_draft(c, p)} · ${ui.person(c, p.author)}"
+            let talk = if c.setting_on("news.comments") { comments(c, p)? } else { ui.none() }
+            return ui.page(mut c, p.title, markup"""
+                <article class="narrow">
+                ${ui.heading(p.title, sub: sub, actions: ui.when(editor, ui.link_button("/news/${p.slug}/edit", c.t("Edit"), true)))}
+                ${ui.when(!p.cover.is_empty(), markup"<img class='cover' src='${p.cover}' alt=''>")}
+                ${ui.prose(p.body)}
+                $talk
+                </article>
+                """)?
+        }
+        if c.on("POST", "/{slug}/comments") {
+            let user = c.must_login()?
+            let p = load(c)?
+            c.must("news.comment")?
+            if !c.setting_on("news.comments") { fail .NotFound }
+            if c.limited("comment:$user", 30, kit.HOUR)? { fail .User("You are posting too fast. Wait a few minutes.") }
+            let body = c.form().text("body", required: true, max: 2000)?
+            let _ = db.sql("INSERT INTO news_comments (news_id, user_id, body, created_at) VALUES (?, ?, ?, ?)").int(p.id).int(user).text(body).int(c.now).run()?
+            if p.user_id is .Some(author) {
+                c.notify([author], cms.Notice { text: "New comment on “{title}”", vars: [("title", p.title.clone())], url: "/news/${p.slug}" })?
+            }
+            return c.go("/news/${p.slug}#comments")
+        }
+        if c.on("POST", "/{slug}/comments/{id}/delete") {
+            let user = c.must_login()?
+            let _ = db.sql("DELETE FROM news_comments WHERE id = ? AND (user_id = ? OR ?)").int(c.id(1)).int(user).flag(c.can("news.moderate")).run()?
+            return c.go("/news/${kit.url_part(c.arg(0))}#comments")
+        }
+
+        if c.on("GET", "/{slug}/edit") {
+            c.must("news.manage")?
+            let p = load(c)?
+            let delete = ui.action("/news/${p.slug}/delete", c.t("Delete"), kind: "danger", confirm: c.t("Delete this and its comments?"))
+            return ui.page(mut c, p.title, markup"<div class='narrow'>${ui.heading(c.t("Edit"), actions: delete)}${form(c, p)}</div>")?
+        }
+        if c.on("POST", "/{slug}/edit") {
+            c.must("news.manage")?
+            let slug = save(c, load(c)?)?
+            c.flash(c.t("Saved."))
+            return c.go("/news/$slug")
+        }
+        if c.on("POST", "/{slug}/delete") {
+            c.must("news.manage")?
+            let p = load(c)?
+            let _ = db.sql("DELETE FROM news WHERE id = ?").int(p.id).run()?
+            c.audit("news.delete", p.title)?
+            return c.go("/news")
+        }
+        fail .NotFound
+    }
+
+    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
+        let rows: Vec<Post> = db.sql("$SELECT WHERE $VISIBLE ORDER BY p.published_at DESC LIMIT 4").int(c.now).flag(c.logged_in()).all()?
+        if rows.len() == 0 { return .None }
+        .Some(markup"<section class='block'><h2><a href='/news'>${c.t("News")}</a></h2>${rows.map { p => item(c, p) }}</section>")
+    }
+
+    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Post> = db.sql("$SELECT WHERE $VISIBLE AND (instr(lower(p.title), lower(?3)) OR instr(lower(p.body), lower(?3))) ORDER BY p.published_at DESC LIMIT 10")
+            .int(c.now).flag(c.logged_in()).text(query).all()?
+        rows.map { p => cms.Hit { title: p.title.clone(), url: "/news/${p.slug}", kind: "News", excerpt: kit.excerpt(p.body) } }
+    }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br() -> Vec<(str, str)> {
+    [
+        ("News", "Notícias"),
+        ("Announcements with comments, a notification to members and an RSS feed.", "Avisos com comentários, notificação aos membros e feed RSS."),
+        ("Publish news", "Publicar notícias"), ("Comment on news", "Comentar notícias"), ("Delete any comment", "Excluir qualquer comentário"),
+        ("Allow comments", "Permitir comentários"), ("Cover image", "Imagem de capa"), ("Notify all members", "Notificar todos os membros"),
+        ("Write news", "Escrever notícia"), ("No news yet.", "Nenhuma notícia ainda."), ("News: {title}", "Notícia: {title}"),
+        ("Comments", "Comentários"), ("No comments yet.", "Nenhum comentário ainda."), ("Your comment", "Seu comentário"), ("Comment", "Comentar"),
+        ("Delete this comment?", "Excluir este comentário?"), ("Log in to comment", "Entre para comentar"),
+        ("New comment on “{title}”", "Novo comentário em “{title}”"), ("Delete this and its comments?", "Excluir a notícia e os comentários?"),
+    ]
+}
