@@ -28,7 +28,7 @@ test("several first requests at the same time prepare the database once", async 
 test("every admin page and plugin page opens", async () => {
   for (const path of ["/admin", "/admin/users", "/admin/users/1", "/admin/roles", "/admin/roles/member", "/admin/files", "/admin/plugins", "/admin/plugins/events", "/admin/settings", "/admin/audit",
     "/admin/pages", "/admin/pages/new", "/admin/forum", "/admin/forum/reports", "/admin/contact", "/account", "/notifications", "/search?q=test", "/news", "/news/new", "/news/feed.xml", "/events", "/events?past=1",
-    "/events/new", "/events/calendar.ics", "/forum", "/polls", "/polls/new", "/library", "/library/new", "/members", "/members/me", "/contact", "/theme.css", "/"]) {
+    "/events/new", "/events/calendar.ics", "/forum", "/polls", "/polls/new", "/library", "/library/new", "/members", "/members/me", "/orgchart", "/orgchart/new", "/contact", "/theme.css", "/"]) {
     assert.equal((await admin.get(path)).status, 200, path);
   }
 });

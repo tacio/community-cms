@@ -1,6 +1,6 @@
 # Community CMS
 
-A small website for a community: pages, news, events with attendance confirmation, forum, polls, document library, member directory and contact form. Each of those is a plugin you can turn off, and you can add your own.
+A small website for a community: pages, news, events with attendance confirmation, forum, polls, document library, member directory, org chart and contact form. Each of those is a plugin you can turn off, and you can add your own.
 
 The server side is written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly. It runs on Cloudflare Workers with a D1 database, inside the free plan, with no payment method needed. The site is available in English and Brazilian Portuguese.
 

@@ -1,0 +1,205 @@
+/// Who answers to whom: positions, and the people who hold them, as a tree.
+namespace orgchart
+
+@derive(std.Json)
+priv struct Position {
+    id: i64 = 0
+    /// The position above. None at the top.
+    parent_id: Option<i64> = .None
+    title: str = ""
+    /// One name per line. Empty when vacant.
+    people: str = ""
+    details: str = ""
+    position: i64 = 0
+}
+
+priv const ALL: str = "SELECT * FROM orgchart_positions ORDER BY position, id LIMIT 1000"
+
+priv fn is_under(p: Position, parent: i64) -> bool { (p.parent_id ?? 0) == parent }
+
+priv fn card(c: cms.Ctx, p: Position, manager: bool) -> html.Html {
+    let people: Vec<html.Html> = if p.people.is_empty() { [markup"<span class='meta'>${c.t("Vacant")}</span>"] } else {
+        p.people.split("\n").map { name => markup"<span>$name</span>" }
+    }
+    let edit = ui.when(manager, markup"""
+        <span class="org-edit"><a href="/orgchart/${p.id}/edit" aria-label="${c.t("Edit")}: ${p.title}">${c.t("Edit")}</a>
+        <a href="/orgchart/new?under=${p.id}" aria-label="${c.t("Add below")}: ${p.title}">${c.t("Add below")}</a></span>
+        """)
+    markup"""
+    <div class="org-card" id="p-${p.id}"><strong>${p.title}</strong>$people${ui.when(!p.details.is_empty(), markup"<span class='meta'>${p.details}</span>")}$edit</div>
+    """
+}
+
+/// The positions right below `parent`, each with its own branch. 0 is the top.
+priv fn branch(c: cms.Ctx, all: Vec<Position>, parent: i64, manager: bool) -> html.Html {
+    let list: Vec<html.Html> = []
+    for p in all {
+        if is_under(p, parent) { list.push(markup"<li>${card(c, p, manager)}${branch(c, all, p.id, manager)}</li>") }
+    }
+    if list.len() == 0 { return ui.none() }
+    if parent == 0 { markup"<ul class='org'>$list</ul>" } else { markup"<ul>$list</ul>" }
+}
+
+/// Fills in the positions that `moving` can go under: all but itself and those below it.
+priv fn add_places(all: Vec<Position>, parent: i64, indent: str, moving: i64, mut out: Vec<(str, str)>) {
+    for p in all {
+        if !is_under(p, parent) || p.id == moving { continue }
+        out.push(("${p.id}", "$indent${p.title}"))
+        add_places(all, p.id, "$indent— ", moving, mut out)
+    }
+}
+
+priv fn form(c: cms.Ctx, p: Position, all: Vec<Position>) -> html.Html {
+    let places: Vec<(str, str)> = [("", c.t("None, it is at the top"))]
+    add_places(all, 0, "", p.id, mut places)
+    let above = if p.parent_id is .Some(id) { "$id" } else { "" }
+    markup"""
+    <form method="post" class="stack">
+    ${ui.field(c.t("Position or body"), "title", value: p.title.clone(), required: true, max: 120, help: c.t("Such as President, or Audit committee."))}
+    ${ui.text_area(c.t("Who holds it"), "people", value: p.people.clone(), help: c.t("One name per line. Leave empty if it is vacant."))}
+    ${ui.field(c.t("Details"), "details", value: p.details.clone(), help: c.t("Optional. For example, the term of office."))}
+    ${ui.select(c.t("Answers to"), "parent", above, places)}
+    ${ui.field(c.t("Order"), "position", value: if p.id == 0 { "" } else { "${p.position}" }, kind: "number", least: .Some(0), help: c.t("Lower numbers come first among those under the same position. Leave empty to put it last."))}
+    <button>${c.t("Save")}</button>
+    </form>
+    """
+}
+
+/// Saves the form over the position with this id, or as a new one when it is 0.
+priv fn save(c: cms.Ctx, id: i64) needs { cms.Host } fails { cms.Stop } {
+    let f = c.form()
+    let title = f.text("title", required: true, max: 120)?
+    let people: Vec<str> = []
+    for line in f.text("people", max: 2000)?.split("\n") {
+        let name = line.trim()
+        if !name.is_empty() { people.push(name.clone()) }
+    }
+    let place = "COALESCE(?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM orgchart_positions WHERE parent_id IS ?4 AND id != ?6))"
+    // Checked in the same statement that writes, so two people editing at once cannot close a circle.
+    let fits = """
+        (?4 IS NULL OR (?4 IN (SELECT id FROM orgchart_positions) AND ?6 NOT IN (
+          WITH RECURSIVE above(id) AS (
+            SELECT ?4 UNION SELECT p.parent_id FROM orgchart_positions p JOIN above ON p.id = above.id WHERE p.parent_id IS NOT NULL
+          ) SELECT id FROM above)))
+        """
+    let sql = if id == 0 {
+        "INSERT INTO orgchart_positions (title, people, details, parent_id, position) SELECT ?1, ?2, ?3, ?4, $place WHERE $fits"
+    } else {
+        "UPDATE orgchart_positions SET title = ?1, people = ?2, details = ?3, parent_id = ?4, position = $place WHERE id = ?6 AND $fits"
+    }
+    let saved = db.sql(sql).text(title).text(kit.join(people, "\n")).text(f.text("details")?).opt_int(f.number("parent", 0, 1_000_000_000)?)
+        .opt_int(f.number("position")?).int(id).run()?
+    if saved == 0 { fail .User("A position cannot answer to itself or to one below it. Choose another.") }
+    c.audit("orgchart.save", title)?
+}
+
+pub layer Orgchart: cms.Plugin needs { cms.Host } {
+    fn info() -> cms.Info {
+        cms.Info {
+            id: "orgchart"
+            name: "Org chart"
+            description: "The positions of the organization, who holds them and who answers to whom."
+            permissions: [
+                cms.Permission { key: "orgchart.view", label: "See the org chart", roles: ["guest", "member"] },
+                cms.Permission { key: "orgchart.manage", label: "Change the org chart", roles: ["editor"] },
+            ]
+            settings: [cms.Setting { key: "intro", label: "Text above the org chart", kind: .Markdown }]
+            nav: [cms.NavItem { href: "/orgchart", label: "Org chart", permission: "orgchart.view" }]
+            migrations: [cms.Migration { id: "001", sql: [
+                """
+                CREATE TABLE orgchart_positions (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER REFERENCES orgchart_positions(id), title TEXT NOT NULL,
+                  people TEXT NOT NULL, details TEXT NOT NULL, position INTEGER NOT NULL
+                )
+                """,
+                "CREATE INDEX orgchart_positions_parent ON orgchart_positions(parent_id)",
+            ] }]
+        }
+    }
+
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
+
+    fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
+        if c.on("GET", "/") {
+            c.must("orgchart.view")?
+            let manager = c.can("orgchart.manage")
+            let all: Vec<Position> = db.sql(ALL).all()?
+            let title = c.t("Org chart")
+            let intro = c.setting("orgchart.intro")
+            let chart = ui.when(all.len() > 0, markup"<div class='org-chart' role='region' aria-label='$title' tabindex='0'>${branch(c, all, 0, manager)}</div>")
+            return ui.page(mut c, title, markup"""
+                ${ui.heading(title, actions: ui.when(manager, ui.link_button("/orgchart/new", c.t("Add position"))))}
+                ${ui.when(!intro.is_empty(), ui.prose(intro))}
+                ${ui.when(all.len() == 0, ui.empty(c.t("No positions yet.")))}
+                $chart
+                """)?
+        }
+        c.must("orgchart.manage")?
+        if c.on("GET", "/new") {
+            let all: Vec<Position> = db.sql(ALL).all()?
+            let title = c.t("Add position")
+            let under = std.text.parse_i64(c.query("under")) ?? 0
+            let p = Position { parent_id: if under > 0 { .Some(under) } else { .None } }
+            return ui.page(mut c, title, markup"<div class='narrow'>${ui.heading(title)}${form(c, p, all)}</div>")?
+        }
+        if c.on("POST", "/new") {
+            save(c, 0)?
+            return c.go("/orgchart")
+        }
+        if c.on("GET", "/{id}/edit") {
+            let found = db.batch([db.sql("SELECT * FROM orgchart_positions WHERE id = ?").int(c.id()), db.sql(ALL)])?
+            let p: Position = found.found(0)?
+            let all: Vec<Position> = found.rows(1)?
+            let delete = ui.action("/orgchart/${p.id}/delete", c.t("Delete"), kind: "danger", confirm: c.t("Delete this position? Those below it move up one level."))
+            return ui.page(mut c, p.title, markup"<div class='narrow'>${ui.heading(c.t("Edit"), actions: delete)}${form(c, p, all)}</div>")?
+        }
+        if c.on("POST", "/{id}/edit") {
+            let id = c.id()
+            let _: Position = db.sql("SELECT * FROM orgchart_positions WHERE id = ?").int(id).found()?
+            save(c, id)?
+            c.flash(c.t("Saved."))
+            return c.go("/orgchart#p-$id")
+        }
+        if c.on("POST", "/{id}/delete") {
+            let id = c.id()
+            let found = db.batch([
+                db.sql("UPDATE orgchart_positions SET parent_id = (SELECT parent_id FROM orgchart_positions WHERE id = ?1) WHERE parent_id = ?1").int(id),
+                db.sql("DELETE FROM orgchart_positions WHERE id = ? RETURNING *").int(id),
+            ])?
+            let p: Position = found.found(1)?
+            c.audit("orgchart.delete", p.title)?
+            return c.go("/orgchart")
+        }
+        fail .NotFound
+    }
+
+    fn search_sql(c: cms.Ctx, query: str) -> Vec<db.Sql> {
+        [db.sql("""
+            SELECT * FROM orgchart_positions WHERE ?1 AND (instr(lower(title), lower(?2)) OR instr(lower(people), lower(?2)) OR instr(lower(details), lower(?2)))
+            ORDER BY position, id LIMIT 10
+            """).flag(c.can("orgchart.view")).text(query)]
+    }
+    fn search(c: cms.Ctx, found: db.Answers) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Position> = found.rows(0)?
+        rows.map { p => cms.Hit { title: p.title.clone(), url: "/orgchart#p-${p.id}", kind: "Org chart", excerpt: p.people.replace("\n", ", ") } }
+    }
+}
+
+/// Texts in Brazilian Portuguese.
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "Org chart" => "Organograma",
+        "The positions of the organization, who holds them and who answers to whom." => "Os cargos da organização, quem os ocupa e quem responde a quem.",
+        "See the org chart" => "Ver o organograma", "Change the org chart" => "Alterar o organograma",
+        "Text above the org chart" => "Texto acima do organograma", "Add position" => "Adicionar cargo", "Add below" => "Adicionar abaixo",
+        "No positions yet." => "Nenhum cargo ainda.", "Vacant" => "Vago",
+        "Position or body" => "Cargo ou órgão", "Such as President, or Audit committee." => "Como Presidente ou Conselho Fiscal.",
+        "Who holds it" => "Quem ocupa", "One name per line. Leave empty if it is vacant." => "Um nome por linha. Deixe vazio se estiver vago.",
+        "Details" => "Detalhes", "Optional. For example, the term of office." => "Opcional. Por exemplo, o período do mandato.",
+        "Answers to" => "Responde a", "None, it is at the top" => "Ninguém, fica no topo", "Order" => "Ordem",
+        "Lower numbers come first among those under the same position. Leave empty to put it last." => "Números menores vêm primeiro entre os que respondem ao mesmo cargo. Deixe vazio para ficar por último.",
+        "A position cannot answer to itself or to one below it. Choose another." => "Um cargo não pode responder a si mesmo nem a um abaixo dele. Escolha outro.",
+        "Delete this position? Those below it move up one level." => "Excluir este cargo? Os que estão abaixo dele sobem um nível.",
+        _ => return .None,
+    })
+}

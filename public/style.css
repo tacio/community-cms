@@ -140,6 +140,32 @@ code { font-size: 0.9em; }
 .prose table { display: block; overflow-x: auto; border-collapse: collapse; }
 .prose td, .prose th { border: 1px solid var(--line); padding: 0.35rem 0.65rem; }
 
+/* Org chart: a tree that goes down and to the right */
+.org-chart { overflow-x: auto; margin-top: 1.5rem; padding: 0.25rem; }
+.org, .org ul { list-style: none; margin: 0; padding: 0; }
+.org > li + li { margin-top: 2.5rem; }
+.org-card { display: flex; flex-direction: column; background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.6rem 0.85rem; line-height: 1.35; }
+.org > li > .org-card { border-top: 4px solid var(--accent); }
+.org-card:target { outline: 3px solid var(--accent); }
+.org-edit { display: flex; flex-wrap: wrap; justify-content: inherit; gap: 0 0.85rem; margin-top: 0.35rem; font-size: 0.9375rem; }
+.org ul { padding-left: 1.5rem; }
+.org ul > li { position: relative; padding-top: 0.6rem; }
+.org ul > li::before { content: ""; position: absolute; top: 0; left: -0.85rem; width: 0.85rem; height: 1.9rem; border: solid var(--muted); border-width: 0 0 1px 1px; }
+.org ul > li:not(:last-child)::after { content: ""; position: absolute; top: 0; bottom: 0; left: -0.85rem; border-left: 1px solid var(--muted); }
+@media (min-width: 52.01rem) {
+  /* With room, the second level stands side by side under the first. */
+  .org { min-width: min-content; }
+  .org > li > .org-card { width: fit-content; min-width: 15rem; max-width: 30rem; margin-inline: auto; text-align: center; }
+  .org > li > .org-card .org-edit { justify-content: center; }
+  .org > li > ul { display: flex; justify-content: center; position: relative; padding: 1.25rem 0 0; }
+  .org > li > ul::before { content: ""; position: absolute; top: 0; left: 50%; height: 1.25rem; border-left: 1px solid var(--muted); }
+  .org > li > ul > li { flex: 0 1 17rem; min-width: 11.5rem; padding: 1.25rem 0.5rem 0; }
+  .org > li > ul > li::before { inset: 0 0 auto 0; width: auto; height: 0; border-width: 1px 0 0; }
+  .org > li > ul > li:first-child::before { left: 50%; }
+  .org > li > ul > li:last-child::before { right: 50%; }
+  .org > li > ul > li::after, .org > li > ul > li:not(:last-child)::after { content: ""; position: absolute; top: 0; bottom: auto; left: 50%; height: 1.25rem; border-left: 1px solid var(--muted); }
+}
+
 /* Forms */
 .stack { display: flex; flex-direction: column; gap: 1.1rem; }
 .stack > button { align-self: flex-start; }
@@ -210,4 +236,4 @@ table { width: 100%; border-collapse: collapse; }
   .site-header .wrap { column-gap: 0.75rem; }
   .brand { flex-basis: 100%; }
 }
-@media print { .site-header, .site-footer, .actions, form { display: none; } }
+@media print { .site-header, .site-footer, .actions, .org-edit, form { display: none; } }

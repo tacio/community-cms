@@ -166,3 +166,48 @@ test("contact messages reach the inbox, and robots do not", async () => {
   assert.ok(text.includes("Hello there") && !text.includes("Buy"));
   assert.equal((await ana.get("/admin/contact")).status, 403);
 });
+
+test("org chart: the tree, moving, deleting and who may see it", async () => {
+  const add = async (title, fields = {}) => {
+    const res = await admin.post("/orgchart/new", { title, ...fields });
+    assert.equal(res.status, 303, res.text);
+    return (await site.db.prepare("SELECT id FROM orgchart_positions WHERE title = ?").bind(title).first()).id;
+  };
+  const above = async (id) => (await site.db.prepare("SELECT parent_id FROM orgchart_positions WHERE id = ?").bind(id).first())?.parent_id;
+  const president = await add("President", { people: "Dora <b>\r\n\r\n  Elias " });
+  const treasurer = await add("Treasurer", { parent: president });
+  const clerk = await add("Clerk", { parent: treasurer, people: "Fred" });
+  const secretary = await add("Secretary", { parent: president, people: "Gina" });
+
+  const visitor = site.visitor();
+  const { text } = await visitor.get("/orgchart");
+  assert.match(text, /President<\/strong><span>Dora &lt;b&gt;<\/span><span>Elias<\/span>/);
+  assert.match(text, /Treasurer<\/strong><span class=.meta.>Vacant/);
+  assert.match(text, /Clerk[\s\S]*<\/ul>[\s\S]*Secretary/, "the branch closes before the next one");
+  assert.ok(!text.includes("/edit"));
+  assert.match((await visitor.get("/search?q=gina")).text, new RegExp(`/orgchart#p-${secretary}`));
+
+  const form = (await admin.get(`/orgchart/${treasurer}/edit`)).text;
+  assert.ok(form.includes("— Secretary") && !form.includes("— Clerk"), "offers only places that make sense");
+  for (const parent of [treasurer, clerk, 999]) {
+    assert.equal((await admin.post(`/orgchart/${treasurer}/edit`, { title: "Treasurer", parent })).status, 422);
+  }
+  assert.equal(await above(treasurer), president);
+  await admin.post(`/orgchart/${secretary}/edit`, { title: "Secretary", people: "Gina", parent: president, position: 0 });
+  assert.match((await visitor.get("/orgchart")).text, /Secretary[\s\S]*Treasurer/);
+
+  for (const path of ["/orgchart/new", `/orgchart/${clerk}/edit`, `/orgchart/${clerk}/delete`]) {
+    assert.equal((await ana.post(path, { title: "Mine" })).status, 403, path);
+  }
+  await admin.post(`/orgchart/${treasurer}/delete`);
+  assert.equal(await above(clerk), president, "those below move up");
+  await admin.post(`/orgchart/${president}/delete`);
+  assert.equal(await above(clerk), null);
+  assert.equal((await admin.post(`/orgchart/${president}/delete`)).status, 404);
+
+  await site.db.prepare("DELETE FROM role_permissions WHERE role_id = 'guest' AND permission = 'orgchart.view'").run();
+  assert.equal((await visitor.get("/orgchart")).status, 303, "visitors must log in");
+  assert.ok(!(await visitor.get("/search?q=gina")).text.includes("Secretary"));
+  assert.ok(!(await visitor.get("/")).text.includes("/orgchart"));
+  assert.equal((await ana.get("/orgchart")).status, 200);
+});

@@ -9,5 +9,6 @@ pub fn each(mut c: cms.Ctx, mut r: cms.Round) needs { cms.Host } fails { cms.Sto
     provide { polls.Polls } { cms.visit(mut c, mut r)? }
     provide { library.Library } { cms.visit(mut c, mut r)? }
     provide { members.Members } { cms.visit(mut c, mut r)? }
+    provide { orgchart.Orgchart } { cms.visit(mut c, mut r)? }
     provide { contact.Contact } { cms.visit(mut c, mut r)? }
 }
