@@ -35,16 +35,30 @@ pub fn Sql.opt_text(move q: Sql, x: Option<str>) -> Sql {
     if x is .Some(s) { q.text(s) } else { q.null() }
 }
 
-/// The answers to a batch, in order.
-pub struct Answers { priv raw: Vec<u8> }
+/// The answers to a batch, in order. Each one is a JSON text.
+pub struct Answers { priv parts: Vec<str> }
 
 /// Runs statements in one trip, as one transaction.
-pub fn batch(list: Vec<Sql>) -> Answers needs { cms.Host } fails { cms.Stop } { Answers { raw: send(list, false)? } }
+pub fn batch(list: Vec<Sql>) -> Answers needs { cms.Host } fails { cms.Stop } { Answers { parts: send(list, false)? } }
+
+/// Runs several lists of statements in one trip, and answers each list apart. Makes no trip for nothing.
+pub fn batches(lists: Vec<Vec<Sql>>) -> Vec<Answers> needs { cms.Host } fails { cms.Stop } {
+    let all: Vec<Sql> = []
+    for list in lists { all.append_cloned(list) }
+    let parts = if all.len() == 0 { [] } else { send(all, false)? }
+    let at: u64 = 0
+    lists.map { list =>
+        let own: Vec<str> = []
+        for i in at..at + list.len() { own.push(parts[i].clone()) }
+        at += list.len()
+        Answers { parts: own }
+    }
+}
 
 /// Runs statements after the page is sent. Nobody hears about a failure except the log.
 pub fn later(list: Vec<Sql>) needs { cms.Host } fails { cms.Stop } { let _ = send(list, true)? }
 
-priv fn send(list: Vec<Sql>, later: bool) -> Vec<u8> needs { cms.Host } fails { cms.Stop } {
+priv fn send(list: Vec<Sql>, later: bool) -> Vec<str> needs { cms.Host } fails { cms.Stop } {
     let request = "{\"op\":\"db\",\"later\":$later,\"list\":["
     for i in 0..list.len() {
         if i > 0 { request.push(",") }
@@ -52,15 +66,15 @@ priv fn send(list: Vec<Sql>, later: bool) -> Vec<u8> needs { cms.Host } fails { 
         request.push("{\"sql\":${std.json.encode(list[i].text)},\"args\":[$args]}")
     }
     request.push("]}")
-    let raw = cms.call(request)
-    let problem = std.json.Cursor.new(raw).opt_str("error") ?? .Some("The database sent an unreadable answer")
-    if problem is .Some(text) { fail .Broken("Database: $text") }
-    raw
+    // One line for each statement, or "!" and what went wrong.
+    let reply = std.text.from_utf8_lossy(cms.call(request))
+    if reply.starts_with("!") { fail .Broken("Database: ${reply[1..]}") }
+    reply.split("\n").map { line => line.clone() }
 }
 
 pub fn Answers.rows<T: std.Json>(a: Answers, i: u64) -> Vec<T> fails { cms.Stop } {
     try {
-        std.json.Cursor.new(a.raw).field("ok")?.index(i)?.field("rows")?.decode<Vec<T>>()?
+        std.json.Cursor.new(a.parts[i]).field("rows")?.decode<Vec<T>>()?
     } catch {
         e => fail .Broken("Database row: ${e.format()}")
     }
@@ -72,10 +86,17 @@ pub fn Answers.first<T: std.Json>(a: Answers, i: u64) -> Option<T> fails { cms.S
     .None
 }
 
+/// The first row of an answer, or the "not found" page.
+pub fn Answers.found<T: std.Json>(a: Answers, i: u64) -> T fails { cms.Stop } {
+    let row: Option<T> = a.first(i)?
+    let .Some(x) = row else { fail .NotFound }
+    x
+}
+
 /// How many rows a statement wrote.
 pub fn Answers.changes(a: Answers, i: u64) -> i64 {
     try {
-        std.json.Cursor.new(a.raw).field("ok")?.index(i)?.field("changes")?.as_i64()?
+        std.json.Cursor.new(a.parts[i]).field("changes")?.as_i64()?
     } catch {
         std.json.Bad { .. } => 0
     }

@@ -63,10 +63,9 @@ pub fn delete_file(id: str) needs { Host } fails { Stop } {
 
 /// Asks for something about stored files, and answers the number in the reply.
 priv fn platform(request: str) -> i64 needs { Host } fails { Stop } {
-    let raw = call(request)
-    let at = std.json.Cursor.new(raw)
-    if (at.opt_str("error") ?? .None) is .Some(text) { fail .Broken("Files: $text") }
-    at.i64_or("ok", 0) ?? 0
+    let reply = std.text.from_utf8_lossy(call(request))
+    if reply.starts_with("!") { fail .Broken("Files: ${reply[1..]}") }
+    std.text.parse_i64(reply) ?? 0
 }
 
 pub fn file_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {

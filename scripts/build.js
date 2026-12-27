@@ -13,7 +13,7 @@ if (existsSync(out) && statSync(out).mtimeMs >= newest) {
   console.log("build/cms.wasm is up to date");
 } else {
   chmodSync(join(root, "scripts/wasm-ld.sh"), 0o755); // Some ways of copying a project lose this.
-  const result = spawnSync("blood", ["build", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", out], {
+  const result = spawnSync("blood", ["build", "--opt", "z", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "-o", out], {
     cwd: root, stdio: "inherit",
     env: { ...process.env, PATH: `${process.env.PATH}:${join(homedir(), ".blood/bin")}`, BLOOD_WASM_LD: join(root, "scripts/wasm-ld.sh") },
   });

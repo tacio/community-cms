@@ -66,12 +66,23 @@ priv fn access(c: cms.Ctx) -> str {
 }
 
 priv fn load_category(c: cms.Ctx, id: i64) -> Category needs { cms.Host } fails { cms.Stop } {
-    let cat: Category = db.sql("SELECT c.*, ${allowed("?2")} AS ok FROM forum_categories c WHERE c.id = ?1").int(id).text(access(c)).found()?
+    allowed_category(db.batch([category_sql(c, id)])?)?
+}
+/// `ok` tells whether the visitor may enter. `allowed_category` stops those who may not.
+priv fn category_sql(c: cms.Ctx, id: i64) -> db.Sql {
+    db.sql("SELECT c.*, ${allowed("?2")} AS ok FROM forum_categories c WHERE c.id = ?1").int(id).text(access(c))
+}
+priv fn allowed_category(found: db.Answers) -> Category fails { cms.Stop } {
+    let cat: Category = found.found(0)?
     if cat.ok == 0 { fail .Denied }
     cat
 }
 priv fn load_topic(c: cms.Ctx, id: i64) -> Topic needs { cms.Host } fails { cms.Stop } {
-    let t: Topic = db.sql("SELECT x.*, ${allowed("?2", "x.access")} AS ok FROM ($TOPIC WHERE t.id = ?1) x").int(id).text(access(c)).found()?
+    allowed_topic(db.batch([topic_sql(c, id)])?)?
+}
+priv fn topic_sql(c: cms.Ctx, id: i64) -> db.Sql { db.sql("SELECT x.*, ${allowed("?2", "x.access")} AS ok FROM ($TOPIC WHERE t.id = ?1) x").int(id).text(access(c)) }
+priv fn allowed_topic(found: db.Answers) -> Topic fails { cms.Stop } {
+    let t: Topic = found.found(0)?
     if t.ok == 0 { fail .Denied }
     t
 }
@@ -131,8 +142,12 @@ priv fn front(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop }
 }
 
 priv fn show_category(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
-    let cat = load_category(c, c.id())?
-    let rows: Vec<Topic> = cms.paged_sql(db.sql("$TOPIC WHERE t.category_id = ? ORDER BY t.pinned DESC, t.last_post_at DESC LIMIT ? OFFSET ?").int(cat.id), c.page_number()).all()?
+    let found = db.batch([
+        category_sql(c, c.id()),
+        cms.paged_sql(db.sql("$TOPIC WHERE t.category_id = ? ORDER BY t.pinned DESC, t.last_post_at DESC LIMIT ? OFFSET ?").int(c.id()), c.page_number()),
+    ])?
+    let cat = allowed_category(found)?
+    let rows: Vec<Topic> = found.rows(1)?
     let more = ui.has_more(mut rows)
     let start = if !c.logged_in() { ui.link_button("/login?next=/forum/c/${cat.id}", c.t("Log in to take part")) }
         else { ui.when(c.can("forum.post"), ui.link_button("/forum/c/${cat.id}/new", c.t("New topic"))) }
@@ -183,18 +198,19 @@ priv fn moderation(c: cms.Ctx, t: Topic, categories: Vec<Category>) -> html.Html
 }
 
 priv fn show_topic(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
-    let t = load_topic(c, c.id())?
     let mod = c.can("forum.moderate")
     let found = db.batch([
-        cms.paged_sql(db.sql("SELECT p.*, u.name FROM forum_posts p LEFT JOIN users u ON u.id = p.user_id WHERE p.topic_id = ? ORDER BY p.id LIMIT ? OFFSET ?").int(t.id), c.page_number()),
-        db.sql("SELECT COUNT(*) AS n FROM forum_follows WHERE topic_id = ? AND user_id = ?").int(t.id).int(c.user_id()),
+        topic_sql(c, c.id()),
+        cms.paged_sql(db.sql("SELECT p.*, u.name FROM forum_posts p LEFT JOIN users u ON u.id = p.user_id WHERE p.topic_id = ? ORDER BY p.id LIMIT ? OFFSET ?").int(c.id()), c.page_number()),
+        db.sql("SELECT COUNT(*) AS n FROM forum_follows WHERE topic_id = ? AND user_id = ?").int(c.id()).int(c.user_id()),
         db.sql("SELECT * FROM forum_categories WHERE ? ORDER BY position, name").flag(mod),
     ])?
-    let rows: Vec<Post> = found.rows(0)?
+    let t = allowed_topic(found)?
+    let rows: Vec<Post> = found.rows(1)?
     let more = ui.has_more(mut rows)
-    let follow_count: Option<db.Count> = found.first(1)?
+    let follow_count: Option<db.Count> = found.first(2)?
     let following = if follow_count is .Some(x) { x.n > 0 } else { false }
-    let categories: Vec<Category> = found.rows(2)?
+    let categories: Vec<Category> = found.rows(3)?
     let url = "/forum/t/${t.id}"
     let follow = ui.when(c.logged_in(), ui.action("$url/follow", if following { c.t("Stop following") } else { c.t("Follow") }, name: "on", value: if following { "0" } else { "1" }))
     let reply = if !c.logged_in() { markup"<p><a href='/login?next=$url'>${c.t("Log in to take part")}</a></p>" } else {
@@ -449,7 +465,7 @@ pub layer Forum: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         c.must("forum.view")?
@@ -534,17 +550,21 @@ pub layer Forum: cms.Plugin needs { cms.Host } {
         fail .NotFound
     }
 
-    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
-        let rows: Vec<Topic> = db.sql("$TOPIC WHERE ${allowed("?1")} ORDER BY t.last_post_at DESC LIMIT 5").text(access(c)).all()?
+    fn home_sql(c: cms.Ctx) -> Vec<db.Sql> { [db.sql("$TOPIC WHERE ${allowed("?1")} ORDER BY t.last_post_at DESC LIMIT 5").text(access(c))] }
+    fn home(c: cms.Ctx, found: db.Answers) -> Option<html.Html> fails { cms.Stop } {
+        let rows: Vec<Topic> = found.rows(0)?
         if rows.len() == 0 { return .None }
         .Some(markup"<section class='block'><h2><a href='/forum'>${c.t("In the forum")}</a></h2><ul class='list'>${rows.map { t => topic_row(c, t, true) }}</ul></section>")
     }
 
-    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
-        let rows: Vec<Found> = db.sql("""
+    fn search_sql(c: cms.Ctx, query: str) -> Vec<db.Sql> {
+        [db.sql("""
             SELECT t.id, t.title, p.id AS post, p.body FROM forum_posts p JOIN forum_topics t ON t.id = p.topic_id JOIN forum_categories c ON c.id = t.category_id
             WHERE ${allowed("?1")} AND p.deleted = 0 AND (instr(lower(p.body), lower(?2)) OR instr(lower(t.title), lower(?2))) GROUP BY t.id ORDER BY t.last_post_at DESC LIMIT 10
-            """).text(access(c)).text(query).all()?
+            """).text(access(c)).text(query)]
+    }
+    fn search(c: cms.Ctx, found: db.Answers) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Found> = found.rows(0)?
         rows.map { r => cms.Hit { title: r.title.clone(), url: "/forum/t/${r.id}/p/${r.post}", kind: "Forum", excerpt: kit.excerpt(r.body) } }
     }
 
@@ -562,30 +582,31 @@ pub layer Forum: cms.Plugin needs { cms.Host } {
 }
 
 /// Texts in Brazilian Portuguese.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("Forum", "Fórum"),
-        ("Discussions in categories, with private areas, notifications and moderation.", "Conversas em categorias, com áreas privadas, notificações e moderação."),
-        ("Read the forum", "Ler o fórum"), ("Start topics and reply", "Criar tópicos e responder"),
-        ("Moderate: pin, close, move, edit and delete anything", "Moderar: fixar, fechar, mover, editar e excluir qualquer coisa"),
-        ("Create and edit categories", "Criar e editar categorias"), ("Forum categories", "Categorias do fórum"),
-        ("Reported posts", "Mensagens denunciadas"), ("Pinned", "Fixado"), ("Closed", "Fechado"), ("{n} reply", "{n} resposta"),
-        ("{n} replies", "{n} respostas"), ("{n} topic", "{n} tópico"), ("{n} topics", "{n} tópicos"),
-        ("The forum needs a category first.", "O fórum precisa de uma categoria primeiro."), ("Create one", "Criar uma"),
-        ("Recent activity", "Atividade recente"), ("New topic", "Novo tópico"), ("Log in to take part", "Entre para participar"),
-        ("No topics yet. Start the first one.", "Nenhum tópico ainda. Comece o primeiro."), ("Post topic", "Publicar tópico"), ("Follow", "Seguir"),
-        ("Stop following", "Deixar de seguir"), ("edited", "editada"), ("This message was removed.", "Esta mensagem foi removida."),
-        ("Delete this message?", "Excluir esta mensagem?"), ("Report", "Denunciar"), ("This topic is closed.", "Este tópico está fechado."),
-        ("Your reply", "Sua resposta"), ("Reply", "Responder"), ("Moderation", "Moderação"), ("Unpin", "Desafixar"),
-        ("Pin to the top", "Fixar no topo"), ("Reopen", "Reabrir"), ("Close topic", "Fechar tópico"), ("Delete topic", "Excluir tópico"),
-        ("Delete this topic and all its replies?", "Excluir este tópico e todas as respostas?"), ("Category", "Categoria"), ("Move", "Mover"),
-        ("New reply in “{title}”", "Nova resposta em “{title}”"), ("Report a message", "Denunciar uma mensagem"),
-        ("Only the moderators see this.", "Só a moderação vê isto."), ("What is wrong?", "O que há de errado?"), ("Send report", "Enviar denúncia"),
-        ("A message was reported in “{title}”", "Uma mensagem foi denunciada em “{title}”"),
-        ("Thank you. The moderators will look at it.", "Obrigado. A moderação vai analisar."), ("No reports.", "Nenhuma denúncia."),
-        ("Remove message", "Remover mensagem"), ("Dismiss", "Descartar"), ("Who can see and post", "Quem pode ver e publicar"),
-        ("Moderators can always see every category.", "A moderação sempre vê todas as categorias."), ("Only the role {role}", "Só o papel {role}"),
-        ("Position", "Posição"), ("New category", "Nova categoria"), ("Delete this category?", "Excluir esta categoria?"),
-        ("Move or delete the topics in this category first.", "Mova ou exclua antes os tópicos desta categoria."), ("In the forum", "No fórum"),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "Forum" => "Fórum",
+        "Discussions in categories, with private areas, notifications and moderation." => "Conversas em categorias, com áreas privadas, notificações e moderação.",
+        "Read the forum" => "Ler o fórum", "Start topics and reply" => "Criar tópicos e responder",
+        "Moderate: pin, close, move, edit and delete anything" => "Moderar: fixar, fechar, mover, editar e excluir qualquer coisa",
+        "Create and edit categories" => "Criar e editar categorias", "Forum categories" => "Categorias do fórum",
+        "Reported posts" => "Mensagens denunciadas", "Pinned" => "Fixado", "Closed" => "Fechado", "{n} reply" => "{n} resposta",
+        "{n} replies" => "{n} respostas", "{n} topic" => "{n} tópico", "{n} topics" => "{n} tópicos",
+        "The forum needs a category first." => "O fórum precisa de uma categoria primeiro.", "Create one" => "Criar uma",
+        "Recent activity" => "Atividade recente", "New topic" => "Novo tópico", "Log in to take part" => "Entre para participar",
+        "No topics yet. Start the first one." => "Nenhum tópico ainda. Comece o primeiro.", "Post topic" => "Publicar tópico", "Follow" => "Seguir",
+        "Stop following" => "Deixar de seguir", "edited" => "editada", "This message was removed." => "Esta mensagem foi removida.",
+        "Delete this message?" => "Excluir esta mensagem?", "Report" => "Denunciar", "This topic is closed." => "Este tópico está fechado.",
+        "Your reply" => "Sua resposta", "Reply" => "Responder", "Moderation" => "Moderação", "Unpin" => "Desafixar",
+        "Pin to the top" => "Fixar no topo", "Reopen" => "Reabrir", "Close topic" => "Fechar tópico", "Delete topic" => "Excluir tópico",
+        "Delete this topic and all its replies?" => "Excluir este tópico e todas as respostas?", "Category" => "Categoria", "Move" => "Mover",
+        "New reply in “{title}”" => "Nova resposta em “{title}”", "Report a message" => "Denunciar uma mensagem",
+        "Only the moderators see this." => "Só a moderação vê isto.", "What is wrong?" => "O que há de errado?", "Send report" => "Enviar denúncia",
+        "A message was reported in “{title}”" => "Uma mensagem foi denunciada em “{title}”",
+        "Thank you. The moderators will look at it." => "Obrigado. A moderação vai analisar.", "No reports." => "Nenhuma denúncia.",
+        "Remove message" => "Remover mensagem", "Dismiss" => "Descartar", "Who can see and post" => "Quem pode ver e publicar",
+        "Moderators can always see every category." => "A moderação sempre vê todas as categorias.", "Only the role {role}" => "Só o papel {role}",
+        "Position" => "Posição", "New category" => "Nova categoria", "Delete this category?" => "Excluir esta categoria?",
+        "Move or delete the topics in this category first." => "Mova ou exclua antes os tópicos desta categoria.", "In the forum" => "No fórum",
+        _ => return .None,
+    })
 }

@@ -73,7 +73,7 @@ pub fn page(mut c: cms.Ctx, title: str, body: html.Html, o: PageOptions = PageOp
     let locked = c.setting_on("site.private") && !c.logged_in()
     let nav: Vec<html.Html> = []
     if !o.bare && !locked {
-        for item in cms.ask(mut c, .Menu)?.menu {
+        for item in cms.menu(mut c)? {
             if item.permission.is_empty() || c.can(item.permission) { nav.push(nav_link(c, item)) }
         }
     }

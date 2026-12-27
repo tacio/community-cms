@@ -48,19 +48,31 @@ pub struct Info {
 pub struct Hit { pub title: str, pub url: str, pub kind: str, pub excerpt: str = "" }
 pub struct Todo { pub label: str, pub count: i64, pub href: str }
 
+/// Finds the translation of an English text. A `match` on literals, so it costs nothing until it is asked.
+pub struct Dictionary { pub find: fn(str) -> Option<str> }
+pub fn no_words() -> Dictionary { Dictionary { find: { _ => .None } } }
+
 pub service Plugin {
     fn info() -> Info;
-    /// Translations: English text, translated text.
-    fn words(locale: str) -> Vec<(str, str)> { [] }
+    /// Translations of the plugin's texts.
+    fn words(locale: str) -> Dictionary { no_words() }
+    /// Statements whose answers `menu` needs. They run on every visit, together with the site's own,
+    /// before it is known who is visiting.
+    fn menu_sql() -> Vec<db.Sql> { [] }
     /// Menu entries that depend on what is in the database.
-    fn menu(c: Ctx) -> Vec<NavItem> fails { Stop } { [] }
+    fn menu(c: Ctx, found: db.Answers) -> Vec<NavItem> fails { Stop } { [] }
     /// Pages under /<id>.
     fn routes(mut c: Ctx) -> Reply fails { Stop } { fail Stop.NotFound }
     /// Pages under /admin/<id>. Each one checks its own permission.
     fn admin(mut c: Ctx) -> Reply fails { Stop } { fail Stop.NotFound }
+    /// Statements whose answers `home` needs. Those of all plugins run in one trip to the database.
+    fn home_sql(c: Ctx) -> Vec<db.Sql> { [] }
     /// Block on the home page. None shows nothing.
-    fn home(c: Ctx) -> Option<html.Html> fails { Stop } { .None }
-    fn search(c: Ctx, query: str) -> Vec<Hit> fails { Stop } { [] }
+    fn home(c: Ctx, found: db.Answers) -> Option<html.Html> fails { Stop } { .None }
+    /// Statements that look for a text, whose answers `search` turns into results.
+    fn search_sql(c: Ctx, query: str) -> Vec<db.Sql> { [] }
+    /// Results from those answers.
+    fn search(c: Ctx, found: db.Answers) -> Vec<Hit> fails { Stop } { [] }
     /// Items that need attention, for the admin overview.
     fn todo(c: Ctx) -> Vec<Todo> fails { Stop } { [] }
     /// Runs every hour.
@@ -72,14 +84,19 @@ pub service Plugin {
 }
 
 /// One question to all plugins, and their answers.
-pub enum Ask { Infos, Words(str), Menu, Routes, Admin, Home, Search(str), Todo, Scheduled, UserDeleted(i64), UserActivated(i64) }
+pub enum Ask { Infos, Words(str), MenuSql, Menu, Routes, Admin, HomeSql, Home, SearchSql(str), Search, Todo, Scheduled, UserDeleted(i64), UserActivated(i64) }
 
 pub struct Round {
     pub ask: Ask
     /// Asks only this plugin.
     pub only: str = ""
+    /// The place in the list of the plugin that is asked next.
+    priv at: u64 = 0
+    /// Statements of each plugin, in order, and what the database answered.
+    pub sql: Vec<Vec<db.Sql>> = []
+    pub found: Vec<db.Answers> = []
     pub infos: Vec<Info> = []
-    pub words: Vec<(str, str)> = []
+    pub words: Vec<Dictionary> = []
     pub menu: Vec<NavItem> = []
     pub reply: Option<Reply> = .None
     pub main: Vec<html.Html> = []
@@ -95,31 +112,45 @@ pub fn visit(mut c: Ctx, mut r: Round) needs { Plugin, Host } fails { Stop } {
         return
     }
     if r.ask is .Words(locale) {
-        let more = Plugin.words(locale)
-        r.words.append_move(move more)
+        r.words.push(Plugin.words(locale))
         return
     }
-    let info = Plugin.info()
-    if !r.only.is_empty() && r.only != info.id { return }
-    if r.ask is .UserDeleted(id) {
-        Plugin.user_deleted(c, id)?
+    if r.ask is .MenuSql {
+        r.sql.push(Plugin.menu_sql())
         return
     }
-    if !c.is_on(info.id) { return }
+    let at = r.at
+    r.at += 1
+    let id = c.infos[at].id.clone()
+    if !r.only.is_empty() && r.only != id { return }
+    if r.ask is .UserDeleted(user) {
+        Plugin.user_deleted(c, user)?
+        return
+    }
+    let on = c.is_on(id)
+    if r.ask is .HomeSql {
+        r.sql.push(if on { Plugin.home_sql(c) } else { [] })
+        return
+    }
+    if r.ask is .SearchSql(query) {
+        r.sql.push(if on { Plugin.search_sql(c, query) } else { [] })
+        return
+    }
+    if !on { return }
     match r.ask {
         .Menu => {
-            let more = Plugin.menu(c)?
+            let more = Plugin.menu(c, r.found[at])?
             r.menu.append_move(move more)
-            for item in move info.nav { r.menu.push(item) }
+            for item in c.infos[at].nav { r.menu.push(item.clone()) }
         }
         .Routes => { r.reply = .Some(Plugin.routes(mut c)?) }
         .Admin => { r.reply = .Some(Plugin.admin(mut c)?) }
         .Home => {
-            let block = Plugin.home(c)?
-            if move block is .Some(b) { if info.home_aside { r.aside.push(b) } else { r.main.push(b) } }
+            let block = Plugin.home(c, r.found[at])?
+            if move block is .Some(b) { if c.infos[at].home_aside { r.aside.push(b) } else { r.main.push(b) } }
         }
-        .Search(q) => {
-            let more = Plugin.search(c, q)?
+        .Search => {
+            let more = Plugin.search(c, r.found[at])?
             r.hits.append_move(move more)
         }
         .Todo => {
@@ -129,18 +160,24 @@ pub fn visit(mut c: Ctx, mut r: Round) needs { Plugin, Host } fails { Stop } {
         .Scheduled => {
             // One plugin failing must not stop the others.
             try { Plugin.scheduled(c)? } catch {
-                Stop.Broken(text) => log("Scheduled work failed in ${info.id}: $text")
-                _ => log("Scheduled work stopped in ${info.id}")
+                Stop.Broken(text) => log("Scheduled work failed in $id: $text")
+                _ => log("Scheduled work stopped in $id")
             }
         }
-        .UserActivated(id) => Plugin.user_activated(c, id)?,
-        .Infos | .Words(_) | .UserDeleted(_) => {}
+        .UserActivated(user) => Plugin.user_activated(c, user)?,
+        .Infos | .Words(_) | .MenuSql | .HomeSql | .SearchSql(_) | .UserDeleted(_) => {}
     }
 }
 
+/// The entries of every plugin that is on.
+pub fn menu(mut c: Ctx) -> Vec<NavItem> needs { Host } fails { Stop } {
+    let found = std.mem.take(mut c.menu)
+    ask(mut c, .Menu, "", found)?.menu
+}
+
 /// Asks every plugin that is on.
-pub fn ask(mut c: Ctx, question: Ask, only: str = "") -> Round needs { Host } fails { Stop } {
-    let r = Round { ask: question.clone(), only: only.clone() }
+pub fn ask(mut c: Ctx, question: Ask, only: str = "", move found: Vec<db.Answers> = []) -> Round needs { Host } fails { Stop } {
+    let r = Round { ask: question.clone(), only: only.clone(), found }
     plugins.each(mut c, mut r)?
     r
 }

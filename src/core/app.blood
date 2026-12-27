@@ -3,7 +3,7 @@ namespace cms
 
 /// Reachable without logging in, even on a members-only site.
 priv fn is_open(path: str) -> bool {
-    if kit.has(["/login", "/login/salt", "/logout", "/setup", "/register", "/forgot", "/theme.css"], path) { return true }
+    if kit.has(["/login", "/login/salt", "/logout", "/setup", "/register", "/forgot"], path) { return true }
     path.starts_with("/verify/") || path.starts_with("/invite/") || path.starts_with("/reset/")
 }
 
@@ -16,7 +16,8 @@ priv fn is_cross_site(req: Request) -> bool {
 priv fn home(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
     // A new site has no address saved yet, so this check costs nothing later on.
     if c.setting("site.url").is_empty() && !is_claimed()? { return c.go("/setup") }
-    let blocks = ask(mut c, .Home)?
+    let sql = ask(mut c, .HomeSql)?.sql
+    let blocks = ask(mut c, .Home, "", db.batches(sql)?)?
     let intro = c.setting("site.intro")
     let tagline = c.setting("site.tagline")
     let main = ui.when(blocks.main.len() > 0, markup"<div class='col'>${blocks.main}</div>")
@@ -31,7 +32,11 @@ priv fn home(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
 
 priv fn search(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
     let q = kit.clip(c.query("q"), 80)
-    let hits: Vec<Hit> = if kit.count_chars(q) < 2 { [] } else { ask(mut c, .Search(q.clone()))?.hits }
+    let hits: Vec<Hit> = []
+    if kit.count_chars(q) >= 2 {
+        let sql = ask(mut c, .SearchSql(q.clone()))?.sql
+        hits = ask(mut c, .Search, "", db.batches(sql)?)?.hits
+    }
     let title = c.t("Search")
     let nothing = ui.when(!q.is_empty() && hits.len() == 0, ui.empty(c.tv("Nothing found for “{q}”.", [("q", q.clone())])))
     let list = hits.map { h =>
@@ -62,20 +67,22 @@ priv fn brightness(color: str) -> f64 {
     sum
 }
 
-priv fn theme(mut c: Ctx) -> Reply {
-    let saved = c.setting("site.color")
+/// The style sheet with the main color. Its address carries the color, so it needs nothing from the
+/// database and browsers can keep it for good.
+priv fn theme(req: Request) -> Reply {
+    let saved = ""
+    let pairs = parse_pairs(req.query)
+    for (name, value) in pairs { if name == "c" { saved = value.clone() } }
     // Checked again here, because this text goes into a style sheet.
     let color = if saved.len() == 7 && saved.starts_with("#") && kit.is_hex(saved[1..].lower(), 6) { saved } else { "#1f5fae" }
     // Dark or light text on the main color, whichever reads better.
     let on = if brightness(color) > 0.3 { "#111" } else { "#fff" }
-    c.header("cache-control", "public, max-age=86400")
     text_reply("text/css; charset=utf-8", ":root{--accent:$color;--on-accent:$on}")
 }
 
 priv fn core_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
     if c.on("GET", "/") { return .Some(home(mut c)?) }
     if c.on("GET", "/search") { return .Some(search(mut c)?) }
-    if c.on("GET", "/theme.css") { return .Some(theme(mut c)) }
     if c.on("POST", "/preview") {
         let _ = c.must_login()?
         return .Some(Reply { body: kit.markdown(c.form().body("text")?).into_str() })
@@ -174,6 +181,10 @@ priv fn serve(head: [u8], body: [u8]) needs { Host } {
     let secure = req.origin.starts_with("https:")
     if is_cross_site(req) {
         send_reply(plain(403, "Cross-site request refused"), [], secure)
+        return
+    }
+    if req.path == "/theme.css" && req.method == "GET" {
+        send_reply(theme(req), [("cache-control", "public, max-age=31536000, immutable")], secure)
         return
     }
     try {

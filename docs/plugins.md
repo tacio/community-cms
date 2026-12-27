@@ -50,13 +50,24 @@ pub layer Recipes: cms.Plugin needs { cms.Host } {
 | Function | What it does |
 |---|---|
 | `routes`, `admin` | Answer the pages under `/recipes` and `/admin/recipes`. The site answers "not found" while the plugin is off. |
-| `menu` | Menu entries that depend on the database. |
-| `home` | A block on the home page. `.None` shows nothing. |
-| `search` | Results for the site's search. Leave out what this visitor may not see. |
+| `menu_sql`, `menu` | Menu entries that depend on the database. The statements run on every visit, before the site knows who is visiting, so `menu` must leave out what this visitor may not see. |
+| `home_sql`, `home` | A block on the home page. `.None` shows nothing. |
+| `search_sql`, `search` | Results for the site's search. Leave out what this visitor may not see. |
 | `todo` | Counts on the admin overview, such as reports to review. |
 | `scheduled` | Runs every hour. |
 | `user_activated`, `user_deleted` | If you store anything about people, erase it in `user_deleted`. |
-| `words` | Translations: pairs of English text and translated text. |
+| `words` | Translations: a function that finds the translated text for an English one. |
+
+`menu`, `home` and `search` come in two steps, so that the statements of all plugins make a single trip to the database. The first lists them, and the second receives the answers in the same order:
+
+```blood
+fn home_sql(c: cms.Ctx) -> Vec<db.Sql> { [db.sql("SELECT * FROM recipes_items ORDER BY id DESC LIMIT 3")] }
+fn home(c: cms.Ctx, found: db.Answers) -> Option<html.Html> fails { cms.Stop } {
+    let rows: Vec<Item> = found.rows(0)?
+    if rows.len() == 0 { return .None }
+    .Some(markup"<section class='block'><h2>${c.t("Recipes")}</h2><ul class='list'>${rows.map { r => markup"<li>${r.title}</li>" }}</ul></section>")
+}
+```
 
 ## What you work with
 
@@ -87,8 +98,10 @@ let rows: Vec<Item> = db.sql("SELECT * FROM recipes_items WHERE title = ?").text
 4. **Write pages with `markup"…"`**, which escapes every value, and use `ui.prose` for Markdown.
 5. **Change data only on `POST`**. The site refuses posts from other sites by itself.
 
+Each request starts from scratch: who is visiting and what they may do is read from the database again, and the memory the last visitor used is erased. A plugin cannot keep anything between requests except in the database.
+
 If a template has a mistake, such as an element that is never closed, the page answers "Something went wrong" and the log says where the template starts.
 
 ## Limits to keep in mind
 
-A request gets 10 ms of processor time on the free plan. Waiting for the database is free, so let SQL do the work, use `LIMIT`, and add an index for what you filter by. Group statements with `db.batch`. Avoid `LIKE` for search, since D1 refuses patterns over 50 bytes; use `instr` as the other plugins do.
+A request gets 10 ms of processor time on the free plan. Waiting for the database is free, so let SQL do the work, use `LIMIT`, and add an index for what you filter by. Each trip to the database has a cost, so group statements with `db.batch`; the site's own pages make two trips, one of them for the settings and the session, and only two admin pages make more. Avoid `LIKE` for search, since D1 refuses patterns over 50 bytes; use `instr` as the other plugins do.

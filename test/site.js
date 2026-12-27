@@ -9,9 +9,15 @@ const modules = Promise.all([read("worker/index.js"), read("build/cms.wasm")]).t
   { type: "CompiledWasm", path: "build/cms.wasm", contents: wasm },
 ]);
 
-export async function startSite(bindings = {}, outboundService = undefined) {
+/** With `memory`, /find-in-memory looks for a text in what the site keeps between requests. See memory.js. */
+export async function startSite(bindings = {}, outboundService = undefined, { memory = false } = {}) {
+  const [script, wasm] = await modules;
+  const parts = memory ? [
+    { type: "ESModule", path: "test/memory.js", contents: (await read("test/memory.js")).toString() },
+    { ...script, contents: script.contents.replace("const idle = [];", "const idle = globalThis.idle = [];") }, wasm,
+  ] : [script, wasm];
   const mf = new Miniflare(convertV4MiniflareOptions({
-    modulesRoot: ".", modules: await modules, compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
+    modulesRoot: ".", modules: parts, compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
     d1Databases: ["DB"], bindings: { SETUP_CODE: "code", ...bindings }, ...(outboundService && { outboundService }),
   }));
   const db = await mf.getD1Database("DB");

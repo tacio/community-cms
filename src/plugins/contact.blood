@@ -24,7 +24,7 @@ pub layer Contact: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         if c.on("GET", "/") {
@@ -101,14 +101,15 @@ pub layer Contact: cms.Plugin needs { cms.Host } {
 }
 
 /// Texts in Brazilian Portuguese.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("Contact", "Contato"),
-        ("A contact form for visitors, with an inbox for the team.", "Um formulário de contato para visitantes, com caixa de entrada para a equipe."),
-        ("Read and handle contact messages", "Ler e tratar mensagens de contato"), ("Text above the form", "Texto acima do formulário"),
-        ("Messages", "Mensagens"), ("New messages", "Mensagens novas"), ("Send message", "Enviar mensagem"),
-        ("New message from {name}", "Nova mensagem de {name}"), ("Thank you! We got your message.", "Obrigado! Recebemos sua mensagem."),
-        ("No messages.", "Nenhuma mensagem."), ("Handled", "Tratada"), ("Mark as open", "Marcar como aberta"),
-        ("Mark as handled", "Marcar como tratada"),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "Contact" => "Contato",
+        "A contact form for visitors, with an inbox for the team." => "Um formulário de contato para visitantes, com caixa de entrada para a equipe.",
+        "Read and handle contact messages" => "Ler e tratar mensagens de contato", "Text above the form" => "Texto acima do formulário",
+        "Messages" => "Mensagens", "New messages" => "Mensagens novas", "Send message" => "Enviar mensagem",
+        "New message from {name}" => "Nova mensagem de {name}", "Thank you! We got your message." => "Obrigado! Recebemos sua mensagem.",
+        "No messages." => "Nenhuma mensagem.", "Handled" => "Tratada", "Mark as open" => "Marcar como aberta",
+        "Mark as handled" => "Marcar como tratada",
+        _ => return .None,
+    })
 }

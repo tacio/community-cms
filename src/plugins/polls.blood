@@ -22,54 +22,63 @@ priv const SELECT: str = "SELECT p.*, (SELECT COUNT(DISTINCT user_id) FROM poll_
 priv fn is_open(c: cms.Ctx, p: Poll) -> bool { if p.closes_at is .Some(at) { at > c.now } else { true } }
 
 priv fn load(c: cms.Ctx) -> Poll needs { cms.Host } fails { cms.Stop } {
-    let p: Poll = db.sql("$SELECT WHERE p.id = ?").int(c.id()).found()?
+    visible(c, db.batch([poll_sql(c)])?)?
+}
+priv fn poll_sql(c: cms.Ctx) -> db.Sql { db.sql("$SELECT WHERE p.id = ?").int(c.id()) }
+priv fn visible(c: cms.Ctx, found: db.Answers) -> Poll fails { cms.Stop } {
+    let p: Poll = found.found(0)?
     if p.members_only == 1 && !c.logged_in() { fail .Denied }
     p
 }
 
-priv fn choices(c: cms.Ctx, p: Poll) -> Vec<Choice> needs { cms.Host } fails { cms.Stop } {
-    db.sql("""
-        SELECT o.id, o.label, COUNT(v.user_id) AS votes, COALESCE(MAX(v.user_id = ?), 0) AS mine FROM poll_options o LEFT JOIN poll_votes v ON v.option_id = o.id
-        WHERE o.poll_id = ? GROUP BY o.id ORDER BY o.id
-        """).int(c.user_id()).int(p.id).all()?
+/// The options of the poll that `which` finds, with their votes. ?1 is the visitor.
+priv fn choices_sql(which: str) -> str {
+    """
+    SELECT o.id, o.label, COUNT(v.user_id) AS votes, COALESCE(MAX(v.user_id = ?1), 0) AS mine FROM poll_options o LEFT JOIN poll_votes v ON v.option_id = o.id
+    WHERE o.poll_id = ($which) GROUP BY o.id ORDER BY o.id
+    """
 }
+priv fn choices(c: cms.Ctx, p: Poll) -> Vec<Choice> needs { cms.Host } fails { cms.Stop } { db.sql(choices_sql("?2")).int(c.user_id()).int(p.id).all()? }
 
 priv fn voters_text(c: cms.Ctx, p: Poll) -> str { c.tn("{n} person voted", "{n} people voted", p.voters) }
 
+priv fn totals(c: cms.Ctx, p: Poll, list: Vec<Choice>) -> html.Html {
+    let lines = list.map { o =>
+        let share = if p.voters == 0 { 0 } else { (o.votes * 200 + p.voters) / (p.voters * 2) }
+        markup"""
+        <li><span>${o.label}${if o.mine == 1 { " ✓" } else { "" }}</span><span class="meta">$share% · ${c.tn("{n} vote", "{n} votes", o.votes)}</span><meter min="0" max="100" value="$share" aria-label="${o.label}"></meter></li>
+        """
+    }
+    markup"<ul class='results'>$lines</ul>"
+}
+
+priv fn vote_form(c: cms.Ctx, p: Poll, list: Vec<Choice>) -> html.Html {
+    if !c.logged_in() { return markup"<p><a href='/login?next=/polls/${p.id}'>${c.t("Log in to vote")}</a></p>" }
+    if !c.can("polls.vote") { return ui.none() }
+    let several = p.multiple == 1
+    let boxes = list.map { o =>
+        markup"""
+        <label class="check"><input type="${if several { "checkbox" } else { "radio" }}" name="option" value="${o.id}" ${html.flag("checked", o.mine == 1)} ${html.flag("required", !several)}><span>${o.label}</span></label>
+        """
+    }
+    markup"""
+    <form method="post" action="/polls/${p.id}" class="stack">
+    <fieldset><legend>${if several { c.t("Choose one or more") } else { c.t("Choose one") }}</legend>$boxes</fieldset>
+    <button>${if voted_in(list) { c.t("Change vote") } else { c.t("Vote") }}</button>
+    </form>
+    """
+}
+
+priv fn voted_in(list: Vec<Choice>) -> bool { list.any({ o => o.mine == 1 }) }
+
 /// The totals, the voting form, or both.
 priv fn ballot(c: cms.Ctx, p: Poll, list: Vec<Choice>) -> html.Html needs { cms.Host } {
-    let voted = list.any({ o => o.mine == 1 })
     let open = is_open(c, p)
-    let show = !open || p.results == "always" || (p.results == "voted" && voted)
-
-    let totals = if !show { ui.none() } else {
-        let lines = list.map { o =>
-            let share = if p.voters == 0 { 0 } else { (o.votes * 200 + p.voters) / (p.voters * 2) }
-            markup"""
-            <li><span>${o.label}${if o.mine == 1 { " ✓" } else { "" }}</span><span class="meta">$share% · ${c.tn("{n} vote", "{n} votes", o.votes)}</span><meter min="0" max="100" value="$share" aria-label="${o.label}"></meter></li>
-            """
-        }
-        markup"<ul class='results'>$lines</ul>"
-    }
-    let vote = if !open { ui.none() } else if !c.logged_in() { markup"<p><a href='/login?next=/polls/${p.id}'>${c.t("Log in to vote")}</a></p>" }
-        else if !c.can("polls.vote") { ui.none() } else {
-            let several = p.multiple == 1
-            let boxes = list.map { o =>
-                markup"""
-                <label class="check"><input type="${if several { "checkbox" } else { "radio" }}" name="option" value="${o.id}" ${html.flag("checked", o.mine == 1)} ${html.flag("required", !several)}><span>${o.label}</span></label>
-                """
-            }
-            markup"""
-            <form method="post" action="/polls/${p.id}" class="stack">
-            <fieldset><legend>${if several { c.t("Choose one or more") } else { c.t("Choose one") }}</legend>$boxes</fieldset>
-            <button>${if voted { c.t("Change vote") } else { c.t("Vote") }}</button>
-            </form>
-            """
-        }
+    let show = !open || p.results == "always" || (p.results == "voted" && voted_in(list))
     let notes = voters_text(c, p)
     if p.closes_at is .Some(at) { notes.push(" · ${if open { c.tv("open until {date}", [("date", c.date_time(at))]) } else { c.t("closed") }}") }
     if !show { notes.push(" · ${if p.results == "voted" { c.t("results appear after you vote") } else { c.t("results appear when it closes") }}") }
-    markup"$totals$vote<p class='meta'>$notes</p>"
+    markup"${if show { totals(c, p, list) } else { ui.none() }}${if open { vote_form(c, p, list) } else { ui.none() }}<p class='meta'>$notes</p>"
 }
 
 /// The options typed in the form: one per line, without repeats.
@@ -130,7 +139,7 @@ pub layer Polls: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         let manager = c.can("polls.manage")
@@ -178,8 +187,9 @@ pub layer Polls: cms.Plugin needs { cms.Host } {
         }
 
         if c.on("GET", "/{id}") {
-            let p = load(c)?
-            let list = choices(c, p)?
+            let found = db.batch([poll_sql(c), db.sql(choices_sql("?2")).int(c.user_id()).int(c.id())])?
+            let p = visible(c, found)?
+            let list: Vec<Choice> = found.rows(1)?
             let close = ui.when(is_open(c, p), ui.action("/polls/${p.id}/close", c.t("Close now"), confirm: c.t("Close this poll? Nobody can vote after that.")))
             let delete = ui.action("/polls/${p.id}/delete", c.t("Delete"), kind: "danger", confirm: c.t("Delete this poll and its votes?"))
             return ui.page(mut c, p.question, markup"""
@@ -222,11 +232,17 @@ pub layer Polls: cms.Plugin needs { cms.Host } {
     }
 
     /// The newest open poll.
-    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
-        let newest: Option<Poll> = db.sql("$SELECT WHERE p.members_only <= ? AND (p.closes_at IS NULL OR p.closes_at > ?) ORDER BY p.id DESC LIMIT 1")
-            .flag(c.logged_in()).int(c.now).first()?
+    fn home_sql(c: cms.Ctx) -> Vec<db.Sql> {
+        let newest = "p.members_only <= ?2 AND (p.closes_at IS NULL OR p.closes_at > ?3) ORDER BY p.id DESC LIMIT 1"
+        [
+            db.sql("$SELECT WHERE $newest").int(c.user_id()).flag(c.logged_in()).int(c.now),
+            db.sql(choices_sql("SELECT p.id FROM polls p WHERE $newest")).int(c.user_id()).flag(c.logged_in()).int(c.now),
+        ]
+    }
+    fn home(c: cms.Ctx, found: db.Answers) -> Option<html.Html> fails { cms.Stop } {
+        let newest: Option<Poll> = found.first(0)?
         let .Some(p) = newest else { return .None }
-        let list = choices(c, p)?
+        let list: Vec<Choice> = found.rows(1)?
         .Some(markup"<section class='block panel'><h2><a href='/polls/${p.id}'>${p.question}</a></h2>${ballot(c, p, list)}</section>")
     }
 
@@ -234,24 +250,25 @@ pub layer Polls: cms.Plugin needs { cms.Host } {
 }
 
 /// Texts in Brazilian Portuguese.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("Polls", "Enquetes"),
-        ("Quick votes for members. Organizers see totals, never who voted for what.", "Votações rápidas para membros. A organização vê os totais, nunca quem votou em quê."),
-        ("Create polls", "Criar enquetes"), ("Vote in polls", "Votar em enquetes"), ("{n} vote", "{n} voto"), ("{n} votes", "{n} votos"),
-        ("Choose one or more", "Escolha uma ou mais"), ("Choose one", "Escolha uma"), ("Change vote", "Mudar voto"), ("Vote", "Votar"),
-        ("Log in to vote", "Entre para votar"), ("{n} person voted", "{n} pessoa votou"), ("{n} people voted", "{n} pessoas votaram"),
-        ("open until {date}", "aberta até {date}"), ("closed", "encerrada"),
-        ("results appear after you vote", "o resultado aparece depois do seu voto"),
-        ("results appear when it closes", "o resultado aparece no encerramento"), ("New poll", "Nova enquete"),
-        ("No polls yet.", "Nenhuma enquete ainda."), ("Open", "Aberta"), ("Question", "Pergunta"), ("Details", "Detalhes"),
-        ("Options, one per line", "Opções, uma por linha"), ("People can choose more than one", "É possível escolher mais de uma"),
-        ("Show results", "Mostrar resultado"), ("After voting", "Depois de votar"), ("Always", "Sempre"), ("When it closes", "No encerramento"),
-        ("Closes", "Encerra em"), ("Empty means you close it by hand.", "Vazio significa que você encerra manualmente."),
-        ("Create poll", "Criar enquete"), ("Write between 2 and 20 different options.", "Escreva de 2 a 20 opções diferentes."),
-        ("New poll: {question}", "Nova enquete: {question}"), ("Close now", "Encerrar agora"),
-        ("Close this poll? Nobody can vote after that.", "Encerrar esta enquete? Ninguém poderá votar depois disso."),
-        ("Delete this poll and its votes?", "Excluir esta enquete e os votos?"), ("This poll is closed.", "Esta enquete está encerrada."),
-        ("Your vote is in.", "Voto registrado."),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "Polls" => "Enquetes",
+        "Quick votes for members. Organizers see totals, never who voted for what." => "Votações rápidas para membros. A organização vê os totais, nunca quem votou em quê.",
+        "Create polls" => "Criar enquetes", "Vote in polls" => "Votar em enquetes", "{n} vote" => "{n} voto", "{n} votes" => "{n} votos",
+        "Choose one or more" => "Escolha uma ou mais", "Choose one" => "Escolha uma", "Change vote" => "Mudar voto", "Vote" => "Votar",
+        "Log in to vote" => "Entre para votar", "{n} person voted" => "{n} pessoa votou", "{n} people voted" => "{n} pessoas votaram",
+        "open until {date}" => "aberta até {date}", "closed" => "encerrada",
+        "results appear after you vote" => "o resultado aparece depois do seu voto",
+        "results appear when it closes" => "o resultado aparece no encerramento", "New poll" => "Nova enquete",
+        "No polls yet." => "Nenhuma enquete ainda.", "Open" => "Aberta", "Question" => "Pergunta", "Details" => "Detalhes",
+        "Options, one per line" => "Opções, uma por linha", "People can choose more than one" => "É possível escolher mais de uma",
+        "Show results" => "Mostrar resultado", "After voting" => "Depois de votar", "Always" => "Sempre", "When it closes" => "No encerramento",
+        "Closes" => "Encerra em", "Empty means you close it by hand." => "Vazio significa que você encerra manualmente.",
+        "Create poll" => "Criar enquete", "Write between 2 and 20 different options." => "Escreva de 2 a 20 opções diferentes.",
+        "New poll: {question}" => "Nova enquete: {question}", "Close now" => "Encerrar agora",
+        "Close this poll? Nobody can vote after that." => "Encerrar esta enquete? Ninguém poderá votar depois disso.",
+        "Delete this poll and its votes?" => "Excluir esta enquete e os votos?", "This poll is closed." => "Esta enquete está encerrada.",
+        "Your vote is in." => "Voto registrado.",
+        _ => return .None,
+    })
 }

@@ -2,7 +2,8 @@
 namespace cms
 
 pub extern service Host {
-    /// Work that takes time: the database, email, stored files. Answers the length of the reply.
+    /// Work that takes time: the database, email, stored files. Answers the length of the reply,
+    /// which starts with "!" when something went wrong.
     fn call(request: [u8]) -> u32 = "cms_call";
     /// Work that is ready at once: random numbers, digests, dates in a time zone.
     fn quick(request: [u8]) -> u32 = "cms_quick";

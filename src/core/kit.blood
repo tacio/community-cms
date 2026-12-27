@@ -25,14 +25,17 @@ pub fn has(list: [str], x: str) -> bool {
 
 /// The first `n` characters.
 pub fn clip(s: str, n: u64) -> str {
-    let out = ""
-    let i: u64 = 0
-    for ch in s.chars() {
-        if i == n { break }
-        out.push_char(ch)
-        i += 1
+    if s.len() <= n { return s.clone() }
+    let bytes = raw(s)
+    let seen: u64 = 0
+    for i in 0..bytes.len() {
+        // Every byte except the later ones of a character starts a new one.
+        if bytes[i] & 0xC0 != 0x80 {
+            if seen == n { return s[0..i].clone() }
+            seen += 1
+        }
     }
-    out
+    s.clone()
 }
 
 pub fn count_chars(s: str) -> u64 {

@@ -83,7 +83,9 @@ pub struct Ctx {
     pub headers: Vec<(str, str)>
     priv granted: Vec<str>
     priv settings: Vec<(str, str)>
-    priv words: Vec<(str, str)>
+    priv words: Vec<Dictionary>
+    /// What each plugin asked for its menu entries.
+    priv menu: Vec<db.Answers>
     /// The part of the address that the current plugin handles.
     priv rest: str
     priv args: Vec<str>
@@ -134,7 +136,10 @@ pub fn Ctx.is_on(c: Ctx, plugin: str) -> bool {
 
 /// Translates a text. English is the key.
 pub fn Ctx.t(c: Ctx, text: str) -> str {
-    for (from, to) in c.words { if from == text { return to.clone() } }
+    for words in c.words {
+        let find = words.find
+        if find(text) is .Some(found) { return found.clone() }
+    }
     text.clone()
 }
 
@@ -320,7 +325,8 @@ priv fn migrate(c: Ctx) needs { Host } fails { Stop } {
 
 /// One trip to the database for everything a page needs before it starts.
 priv fn load(mut c: Ctx, session: str) needs { Host } fails { Stop } {
-    let found = db.batch([
+    let lists = ask(mut c, .MenuSql)?.sql
+    lists.push([
         db.sql("SELECT key, value FROM settings"),
         db.sql("""
             SELECT u.id, u.email, u.name, u.status, u.email_notifications, u.created_at, s.expires_at AS session_expires,
@@ -333,7 +339,9 @@ priv fn load(mut c: Ctx, session: str) needs { Host } fails { Stop } {
             SELECT role_id, permission FROM role_permissions WHERE role_id IN ('guest', 'member')
               OR role_id IN (SELECT ur.role_id FROM sessions s JOIN user_roles ur ON ur.user_id = s.user_id WHERE s.token_hash = ?)
             """).text(session),
-    ])?
+    ])
+    c.menu = db.batches(lists)?
+    let found = try { c.menu.pop()? } catch { std.NotFound { .. } => fail .Broken("The database gave no answer") }
     let settings: Vec<SettingRow> = found.rows(0)?
     c.settings = []
     for s in settings {
@@ -390,7 +398,7 @@ pub fn start(move req: Request, move form_body: str, system: bool = false) -> Ct
     let rest = req.path.clone()
     let c = Ctx {
         req, now, user: .None, roles: [], locale: "en", tz: "UTC", origin: "", unread: 0, infos: [], headers: [],
-        granted: [], settings: [], words: [], rest, args: [], form_body,
+        granted: [], settings: [], words: [], menu: [], rest, args: [], form_body,
     }
     c.infos = ask(mut c, .Infos)?.infos
     let token = c.cookie(session_cookie(c))
@@ -401,10 +409,8 @@ pub fn start(move req: Request, move form_body: str, system: bool = false) -> Ct
     let site = c.setting("site.url")
     c.origin = if site.is_empty() { c.req.origin.clone() } else { std.text.trim_bytes(site, { b => b == '/' }) }
     if c.locale != "en" {
-        let texts = words.core(c.locale)
-        let more = ask(mut c, .Words(c.locale.clone()))?.words
-        texts.append_move(move more)
-        c.words = texts
+        c.words = ask(mut c, .Words(c.locale.clone()))?.words
+        c.words.push(words.core(c.locale))
     }
     c
 }

@@ -144,12 +144,15 @@ priv fn rsvp_panel(c: cms.Ctx, e: Event, mine: Option<Rsvp>) -> html.Html needs 
 }
 
 priv fn event_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.Stop } {
-    let e = load(c)?
-    let mine: Option<Rsvp> = db.sql("SELECT * FROM rsvps WHERE event_id = ? AND user_id = ?").int(e.id).int(c.user_id()).first()?
-    let people: Vec<Guest> = if !c.logged_in() || !c.setting_on("events.show_attendees") { [] } else {
-        db.sql("SELECT COALESCE(u.name, r.name) AS name, r.party FROM rsvps r LEFT JOIN users u ON u.id = r.user_id WHERE r.event_id = ? AND r.status = 'going' ORDER BY r.id LIMIT 200")
-            .int(e.id).all()?
-    }
+    let found = db.batch([
+        event_sql(c),
+        db.sql("SELECT * FROM rsvps WHERE event_id = ? AND user_id = ?").int(c.id()).int(c.user_id()),
+        db.sql("SELECT COALESCE(u.name, r.name) AS name, r.party FROM rsvps r LEFT JOIN users u ON u.id = r.user_id WHERE r.event_id = ? AND r.status = 'going' AND ? ORDER BY r.id LIMIT 200")
+            .int(c.id()).flag(c.logged_in() && c.setting_on("events.show_attendees")),
+    ])?
+    let e = visible(c, found)?
+    let mine: Option<Rsvp> = found.first(1)?
+    let people: Vec<Guest> = found.rows(2)?
     let guests = people.map { p => markup"<li>${ui.person(c, p.name)}${if p.party > 1 { " +${p.party - 1}" } else { "" }}</li>" }
     let place = if e.location.is_empty() { ui.none() } else if kit.is_web_address(e.location) {
         markup"<p class='sub'><a href='${e.location}' rel='noopener'>${e.location}</a></p>"
@@ -177,7 +180,11 @@ priv fn event_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cms.S
 
 /// The event at this address, if the visitor may see it.
 priv fn load(c: cms.Ctx) -> Event needs { cms.Host } fails { cms.Stop } {
-    let e: Event = db.sql("$SELECT WHERE e.id = ?").int(c.id()).found()?
+    visible(c, db.batch([event_sql(c)])?)?
+}
+priv fn event_sql(c: cms.Ctx) -> db.Sql { db.sql("$SELECT WHERE e.id = ?").int(c.id()) }
+priv fn visible(c: cms.Ctx, found: db.Answers) -> Event fails { cms.Stop } {
+    let e: Event = found.found(0)?
     if !c.can("events.manage") {
         if e.status == "draft" { fail .NotFound }
         if e.members_only == 1 && !c.logged_in() { fail .Denied }
@@ -397,7 +404,7 @@ pub layer Events: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         if c.on("GET", "/") { return list_page(mut c)? }
@@ -469,17 +476,21 @@ pub layer Events: cms.Plugin needs { cms.Host } {
         fail .NotFound
     }
 
-    fn home(c: cms.Ctx) -> Option<html.Html> fails { cms.Stop } {
-        let rows: Vec<Event> = db.sql("$SELECT WHERE $UPCOMING ORDER BY e.starts_at LIMIT 5").int(c.now).flag(c.logged_in()).all()?
+    fn home_sql(c: cms.Ctx) -> Vec<db.Sql> { [db.sql("$SELECT WHERE $UPCOMING ORDER BY e.starts_at LIMIT 5").int(c.now).flag(c.logged_in())] }
+    fn home(c: cms.Ctx, found: db.Answers) -> Option<html.Html> fails { cms.Stop } {
+        let rows: Vec<Event> = found.rows(0)?
         if rows.len() == 0 { return .None }
         .Some(markup"<section class='block'><h2><a href='/events'>${c.t("Upcoming events")}</a></h2><ul class='events'>${rows.map { e => event_row(c, e) }}</ul></section>")
     }
 
-    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
-        let rows: Vec<Event> = db.sql("""
+    fn search_sql(c: cms.Ctx, query: str) -> Vec<db.Sql> {
+        [db.sql("""
             $SELECT WHERE $VISIBLE AND ?1 AND (instr(lower(e.title), lower(?3)) OR instr(lower(e.body), lower(?3)) OR instr(lower(e.location), lower(?3)))
             ORDER BY e.starts_at DESC LIMIT 10
-            """).int(c.now).flag(c.logged_in()).text(query).all()?
+            """).int(c.now).flag(c.logged_in()).text(query)]
+    }
+    fn search(c: cms.Ctx, found: db.Answers) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Event> = found.rows(0)?
         rows.map { e => cms.Hit { title: e.title.clone(), url: "/events/${e.id}", kind: "Event", excerpt: "${c.date_time(e.starts_at)}. ${kit.excerpt(e.body)}" } }
     }
 

@@ -50,7 +50,7 @@ pub layer Library: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         let manager = c.can("library.manage")
@@ -135,22 +135,26 @@ pub layer Library: cms.Plugin needs { cms.Host } {
         fail .NotFound
     }
 
-    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
-        let rows: Vec<Item> = db.sql("SELECT * FROM library_items WHERE members_only <= ?1 AND (instr(lower(title), lower(?2)) OR instr(lower(description), lower(?2))) LIMIT 10")
-            .flag(c.logged_in()).text(query).all()?
+    fn search_sql(c: cms.Ctx, query: str) -> Vec<db.Sql> {
+        [db.sql("SELECT * FROM library_items WHERE members_only <= ?1 AND (instr(lower(title), lower(?2)) OR instr(lower(description), lower(?2))) LIMIT 10")
+            .flag(c.logged_in()).text(query)]
+    }
+    fn search(c: cms.Ctx, found: db.Answers) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Item> = found.rows(0)?
         rows.map { i => cms.Hit { title: i.title.clone(), url: i.url.clone(), kind: "Document", excerpt: i.description.clone() } }
     }
 }
 
 /// Texts in Brazilian Portuguese.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("Library", "Biblioteca"), ("Document", "Documento"),
-        ("Documents and links in folders, such as minutes, statutes and forms.", "Documentos e links em pastas, como atas, estatutos e formulários."),
-        ("Add and remove documents", "Adicionar e remover documentos"), ("Add document", "Adicionar documento"),
-        ("No documents yet.", "Nenhum documento ainda."), ("General", "Geral"), ("Delete this document?", "Excluir este documento?"),
-        ("Folder", "Pasta"), ("File", "Arquivo"), ("Or a link", "Ou um link"),
-        ("Good for large files kept in Google Drive or similar.", "Bom para arquivos grandes guardados no Google Drive ou similar."),
-        ("Choose a file or enter a link.", "Escolha um arquivo ou informe um link."),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "Library" => "Biblioteca", "Document" => "Documento",
+        "Documents and links in folders, such as minutes, statutes and forms." => "Documentos e links em pastas, como atas, estatutos e formulários.",
+        "Add and remove documents" => "Adicionar e remover documentos", "Add document" => "Adicionar documento",
+        "No documents yet." => "Nenhum documento ainda.", "General" => "Geral", "Delete this document?" => "Excluir este documento?",
+        "Folder" => "Pasta", "File" => "Arquivo", "Or a link" => "Ou um link",
+        "Good for large files kept in Google Drive or similar." => "Bom para arquivos grandes guardados no Google Drive ou similar.",
+        "Choose a file or enter a link." => "Escolha um arquivo ou informe um link.",
+        _ => return .None,
+    })
 }

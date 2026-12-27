@@ -42,6 +42,36 @@ test("pages for people without an account have their forms", async () => {
   assert.match((await v.get("/login")).text, /<input type="password"/);
 });
 
+test("people who visit at the same time only see their own pages", async () => {
+  const names = ["Zuleica", "Quirino", "Wanderley"];
+  const people = [];
+  for (const name of names) people.push(await addMember(site, admin, name));
+  await Promise.all(people.flatMap((person, i) => [1, 2, 3].map(async () => {
+    for (let n = 0; n < 15; n++) {
+      const { text } = await person.get("/account");
+      assert.deepEqual(names.filter((name) => text.includes(name)), [names[i]]);
+      assert.equal((await site.visitor().get("/account")).status, 303);
+    }
+  })));
+});
+
+test("nothing about a visitor stays in memory", async (t) => {
+  const fresh = await startSite({}, undefined, { memory: true });
+  t.after(() => fresh.stop());
+  const ada = fresh.visitor();
+  await ada.setup();
+  assert.match((await ada.get("/account")).text, /ada@example\.com/);
+  await ada.post("/contact", { name: "Ada", email: "ada@example.com", body: "Only for the organizers" });
+  assert.match((await ada.get("/admin/contact")).text, /Only for the organizers/);
+  await Promise.all(Array.from({ length: 6 }, () => ada.get("/account")));
+  const [session] = ada.cookies.values();
+  const text = [session, "ada@example.com", "Only for the organizers", password("ada").key, "users.manage"];
+  const answer = JSON.parse((await fresh.visitor().get(`/find-in-memory?${new URLSearchParams(text.map((x) => ["text", x]))}`)).text);
+  assert.ok(answer.instances > 1);
+  // The names of permissions are part of the program, so this one shows that the search works.
+  assert.deepEqual(answer.found, ["users.manage"]);
+});
+
 test("log in, wrong password, log out, open redirects", async () => {
   const v = site.visitor();
   assert.equal((await v.login("ada@example.com", "nope")).status, 422);

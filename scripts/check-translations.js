@@ -6,13 +6,13 @@ const files = readdirSync("src", { recursive: true }).filter((f) => f.endsWith("
 const string = String.raw`"((?:[^"\\$\n]|\\.)+)"`;
 const all = (source, pattern) => [...source.matchAll(new RegExp(pattern, "g"))].flatMap((m) => m.slice(1)).filter(Boolean).map((s) => s.replace(/\\(["\\])/g, "$1"));
 
-// Every function whose name is a language, such as pt_br(), is a dictionary of (English, translated) pairs.
+// Every function whose name is a language, such as pt_br, is a dictionary: a `match` from English to that language.
 const used = new Set(), dictionaries = new Map();
 let code = "";
 for (const file of files) {
-  const source = readFileSync(join("src", file), "utf8").replace(/^ *\/\/.*$/gm, "").replace(/^(?:priv |pub )?fn ([a-z]{2}(?:_[a-z]{2})?)\(\) -> Vec<\(str, str\)> \{[\s\S]*?^\}/gm, (body, locale) => {
+  const source = readFileSync(join("src", file), "utf8").replace(/^ *\/\/.*$/gm, "").replace(/^(?:priv |pub )?fn ([a-z]{2}(?:_[a-z]{2})?)\(text: str\) -> Option<str> \{[\s\S]*?^\}/gm, (body, locale) => {
     const words = dictionaries.get(locale) ?? dictionaries.set(locale, new Set()).get(locale);
-    all(body, String.raw`\(${string}, "(?:[^"\\]|\\.)*"\)`).forEach((s) => words.add(s));
+    all(body, String.raw`${string} => "(?:[^"\\]|\\.)*"`).forEach((s) => words.add(s));
     return "";
   });
   code += source;

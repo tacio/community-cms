@@ -57,11 +57,11 @@ const slow = {
   async db({ list, later }, { env, waitUntil }) {
     const run = async () => {
       const results = await env.DB.batch(list.map(({ sql, args }) => env.DB.prepare(sql).bind(...args)));
-      return results.map((r) => ({ rows: r.results ?? [], changes: r.meta.changes ?? 0 }));
+      return results.map((r) => JSON.stringify({ rows: r.results ?? [], changes: r.meta.changes ?? 0 })).join("\n");
     };
     if (!later) return run();
     waitUntil(run().catch((e) => console.error("Database work failed", e)));
-    return [];
+    return "";
   },
 
   async post({ url, auth, body }, { waitUntil }) {
@@ -118,52 +118,87 @@ async function openFile({ file, storage }, env) {
 // ---------- Running the site ----------
 
 /**
- * Each request runs in its own instance, with its own memory: nothing can pass from one visitor to
- * another, and everything is released at the end. The compiled code is shared, so this is cheap.
+ * An instance of the compiled site, with its own memory. It serves one request at a time, so visitors
+ * who arrive together never share one. Starting an instance is slow, so a few are kept for later
+ * requests. Between two requests the whole memory goes back to how it was before the first one, so
+ * nothing of a visitor stays behind. After an error, or once it has grown large, an instance is
+ * thrown away.
  */
-async function run(entry, inputs, scope) {
-  let exports, reply = new Uint8Array(0), answer = null;
-  const view = (at, length) => new Uint8Array(exports.memory.buffer, at >>> 0, length >>> 0);
-  const read = (at, length) => decoder.decode(view(at, length));
-  const keep = (text) => { reply = encoder.encode(text); return reply.length; };
+class Site {
+  scope = null;
+  answer = null;
+  reply = new Uint8Array(0);
 
-  const instance = await WebAssembly.instantiate(site, {
-    env: {
-      cms_quick: (at, length) => { const q = JSON.parse(read(at, length)); return keep(quick[q.op](q)); },
-      // The site waits here while the platform works, and other requests go on.
-      cms_call: new WebAssembly.Suspending(async (at, length) => {
-        const q = JSON.parse(read(at, length));
-        try {
-          return keep(JSON.stringify({ ok: await slow[q.op](q, scope) }));
-        } catch (e) {
-          return keep(JSON.stringify({ error: String(e?.message ?? e) }));
-        }
-      }),
-      cms_read: (at, length) => { view(at, length).set(reply.subarray(0, length >>> 0)); },
-      cms_respond: (head, headLength, body, bodyLength) => {
-        answer = { ...JSON.parse(read(head, headLength)), body: view(body, bodyLength).slice() };
+  constructor() {
+    const read = (at, length) => decoder.decode(this.view(at, length));
+    const keep = (text) => { this.reply = encoder.encode(text); return this.reply.length; };
+    const { exports } = new WebAssembly.Instance(site, {
+      env: {
+        cms_quick: (at, length) => { const q = JSON.parse(read(at, length)); return keep(quick[q.op](q)); },
+        // The site waits here while the platform works, and other requests go on.
+        cms_call: new WebAssembly.Suspending((at, length) => {
+          const q = JSON.parse(read(at, length));
+          if (!this.scope) return keep(rehearsal(q));
+          return slow[q.op](q, this.scope).then((answer) => keep(String(answer)), (e) => keep(`!${e?.message ?? e}`));
+        }),
+        cms_read: (at, length) => { this.view(at, length).set(this.reply.subarray(0, length >>> 0)); },
+        cms_respond: (head, headLength, body, bodyLength) => {
+          this.answer = { ...JSON.parse(read(head, headLength)), body: this.view(body, bodyLength).slice() };
+        },
       },
-    },
-  });
-  exports = instance.exports;
-  exports.__wasm_call_ctors?.();
-  const args = [];
-  for (const bytes of inputs) {
-    const at = exports.blood_alloc(Math.max(1, bytes.length), 16) >>> 0;
-    if (!at) throw new Error("Out of memory");
-    view(at, bytes.length).set(bytes);
-    args.push(at, bytes.length);
+    });
+    exports.__wasm_call_ctors?.();
+    this.exports = exports;
+    clean ??= new Uint8Array(exports.memory.buffer).slice();
+    this.waiting = { cms_handle: WebAssembly.promising(exports.cms_handle), cms_scheduled: WebAssembly.promising(exports.cms_scheduled) };
   }
-  await WebAssembly.promising(exports[entry])(...args);
+
+  view(at, length) { return new Uint8Array(this.exports.memory.buffer, at >>> 0, length >>> 0); }
+
+  /** Copies the inputs in, as pairs of address and length. */
+  place(inputs) {
+    return inputs.flatMap((bytes) => {
+      const at = this.exports.blood_alloc(Math.max(1, bytes.length), 16) >>> 0;
+      if (!at) throw new Error("Out of memory");
+      this.view(at, bytes.length).set(bytes);
+      return [at, bytes.length];
+    });
+  }
+
+  /** Erases everything about the request and keeps the instance for another one. */
+  rest() {
+    const memory = new Uint8Array(this.exports.memory.buffer);
+    if (idle.length >= MAX_IDLE || memory.length > MAX_MEMORY) return;
+    memory.set(clean);
+    memory.fill(0, clean.length); // What was added while running starts as zeros.
+    this.scope = this.answer = null;
+    this.reply = new Uint8Array(0);
+    idle.push(this);
+  }
+}
+
+const MAX_IDLE = 8;
+const MAX_MEMORY = 4 * 1024 * 1024;
+const idle = [];
+/** The memory of an instance that has not served anyone. The same for all of them. */
+let clean;
+
+async function run(entry, inputs, scope) {
+  const instance = idle.pop() ?? new Site();
+  instance.scope = scope;
+  await instance.waiting[entry](...instance.place(inputs)); // After an error the instance is not kept.
+  const { answer } = instance;
+  instance.rest();
   return answer;
 }
 
 function describe(request, env) {
-  const url = new URL(request?.url ?? "https://scheduled.invalid/");
+  // The platform has already tidied the address, so cutting it is enough: origin, path, query.
+  const [, origin, path, query = ""] = /^([^/]+\/\/[^/]+)([^?#]*)\??([^#]*)/.exec(request?.url ?? "https://site.invalid/");
   const header = (name) => request?.headers.get(name) ?? "";
   return encoder.encode(JSON.stringify({
     method: request?.method === "HEAD" ? "GET" : request?.method ?? "GET",
-    origin: url.origin, path: url.pathname, query: url.search.slice(1), now: Date.now(),
+    origin, path, query, now: Date.now(),
     ip: header("cf-connecting-ip") || "local", cookie: header("cookie"), from_origin: header("origin"), fetch_site: header("sec-fetch-site"),
     accept: header("accept"), language: header("accept-language"), kind: header("content-type"), length: Number(header("content-length")) || 0,
     file_name: header("x-file-name") || "file", members_only: header("x-members-only"),
@@ -178,7 +213,7 @@ export default {
     const waitUntil = (p) => execution.waitUntil(p);
     try {
       let form = new Uint8Array(0);
-      const upload = request.method === "POST" && new URL(request.url).pathname === "/files";
+      const upload = request.method === "POST" && /^[^/]+\/\/[^/]+\/files(?:\?|$)/.test(request.url);
       if (request.body && !upload) {
         form = await readUpTo(request, MAX_FORM);
         if (!form) return new Response("Too much text", { status: 413 });
@@ -197,3 +232,22 @@ export default {
     await run("cms_scheduled", [describe(null, env)], { env, waitUntil: (p) => execution.waitUntil(p) });
   },
 };
+
+// ---------- Warming up ----------
+
+/** Stands in for the database during the rehearsal: a site with an address and nothing in it. */
+function rehearsal({ list = [] }) {
+  const settings = [{ key: "site.url", value: '"https://rehearsal.invalid"' }];
+  return list.map(({ sql }) => JSON.stringify({ rows: sql.startsWith("SELECT key, value FROM settings") ? settings : [], changes: 0 })).join("\n");
+}
+
+// Code is compiled the first time it runs. Showing an empty home page while the Worker starts, before
+// any request, keeps most of that work out of the first visitor's page.
+try {
+  const first = new Site();
+  await first.waiting.cms_handle(...first.place([describe(null, {}), new Uint8Array(0)]));
+  if (first.answer?.status !== 200) throw new Error(`Answered ${first.answer?.status}`);
+  first.rest();
+} catch (e) {
+  console.error("Warming up failed", e); // The site still works, only slower at first.
+}

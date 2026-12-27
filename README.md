@@ -10,6 +10,7 @@ Blood is young. Its authors call it an early pre-alpha, warn that new versions m
 
 - This project stays on Blood 0.0.23 (`toolchain` in `package.blood`). Move to a newer version only with time to fix and test.
 - The site does not use Blood's cryptography. Random codes and digests come from Cloudflare's own functions.
+- The compiled site serves one visitor at a time, and its memory is erased before the next one. So even a memory error in Blood should not show one person's data to another. `npm test` checks that nothing stays behind.
 - Keep backups, and try changes on your computer before you deploy.
 
 ## What you need
@@ -76,7 +77,7 @@ If a daily limit runs out, the site shows an error until midnight UTC. Nothing i
 
 Uploads go up to 3 MB each. For files up to 25 MB, turn on R2 storage in `wrangler.jsonc`; it has a free allowance too, but Cloudflare asks for a payment method. Large documents can also be links to Google Drive or similar.
 
-Each request also gets 10 ms of processor time. On a test computer a page used about 5 ms, and the first one after a quiet period 20 to 30 ms. Cloudflare tolerates that now and then, but watch for "exceeded CPU" errors in the dashboard after you deploy. That is why passwords are strengthened in the browser and not on the server (see the note in `src/core/auth.blood`), and why logging in needs JavaScript.
+Each request also gets 10 ms of processor time. On a test computer a page used 3 to 4 ms, and the first one after a quiet period about 30 ms, most of it spent by the platform itself. Cloudflare tolerates that now and then, but watch for "exceeded CPU" errors in the dashboard after you deploy. That is why passwords are strengthened in the browser and not on the server (see the note in `src/core/auth.blood`), and why logging in needs JavaScript.
 
 Deploys use Wrangler, which Cloudflare still supports. It now also offers a newer tool, `cf`; there is no need to switch.
 

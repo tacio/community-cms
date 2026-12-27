@@ -80,12 +80,14 @@ pub layer Pages: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
-    fn menu(c: cms.Ctx) -> Vec<cms.NavItem> fails { cms.Stop } {
-        let rows: Vec<Page> = db.sql("SELECT * FROM pages WHERE published = 1 AND in_menu = 1 AND members_only <= ? ORDER BY position, title LIMIT 12")
-            .flag(c.logged_in()).all()?
-        rows.map { p => cms.NavItem { href: "/pages/${p.slug}", label: p.title.clone() } }
+    fn menu_sql() -> Vec<db.Sql> {
+        [db.sql("SELECT slug, title, members_only FROM pages WHERE published = 1 AND in_menu = 1 ORDER BY position, title LIMIT 24")]
+    }
+    fn menu(c: cms.Ctx, found: db.Answers) -> Vec<cms.NavItem> fails { cms.Stop } {
+        let rows: Vec<Page> = found.rows(0)?
+        rows.filter({ p => p.members_only == 0 || c.logged_in() }).map { p => cms.NavItem { href: "/pages/${p.slug}", label: p.title.clone() } }
     }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
@@ -164,24 +166,28 @@ pub layer Pages: cms.Plugin needs { cms.Host } {
         fail .NotFound
     }
 
-    fn search(c: cms.Ctx, query: str) -> Vec<cms.Hit> fails { cms.Stop } {
-        let rows: Vec<Page> = db.sql("""
+    fn search_sql(c: cms.Ctx, query: str) -> Vec<db.Sql> {
+        [db.sql("""
             SELECT * FROM pages WHERE published = 1 AND members_only <= ?1
             AND (instr(lower(title), lower(?2)) OR instr(lower(body), lower(?2))) LIMIT 10
-            """).flag(c.logged_in()).text(query).all()?
+            """).flag(c.logged_in()).text(query)]
+    }
+    fn search(c: cms.Ctx, found: db.Answers) -> Vec<cms.Hit> fails { cms.Stop } {
+        let rows: Vec<Page> = found.rows(0)?
         rows.map { p => cms.Hit { title: p.title.clone(), url: "/pages/${p.slug}", kind: "Page", excerpt: kit.excerpt(p.body) } }
     }
 }
 
 /// Texts in Brazilian Portuguese.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("Pages", "Páginas"), ("Page", "Página"), ("New page", "Nova página"),
-        ("Fixed pages, such as “About us”, with a menu and earlier versions.", "Páginas fixas, como “Quem somos”, com menu e versões anteriores."),
-        ("Create and edit pages", "Criar e editar páginas"), ("Show in the menu", "Mostrar no menu"), ("Position in the menu", "Posição no menu"),
-        ("No pages yet. “About us” is a good first one.", "Nenhuma página ainda. “Quem somos” é um bom começo."),
-        ("Delete this page and its earlier versions?", "Excluir esta página e suas versões anteriores?"),
-        ("This is an earlier version. Save to bring it back.", "Esta é uma versão anterior. Salve para restaurá-la."),
-        ("Earlier versions", "Versões anteriores"),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "Pages" => "Páginas", "Page" => "Página", "New page" => "Nova página",
+        "Fixed pages, such as “About us”, with a menu and earlier versions." => "Páginas fixas, como “Quem somos”, com menu e versões anteriores.",
+        "Create and edit pages" => "Criar e editar páginas", "Show in the menu" => "Mostrar no menu", "Position in the menu" => "Posição no menu",
+        "No pages yet. “About us” is a good first one." => "Nenhuma página ainda. “Quem somos” é um bom começo.",
+        "Delete this page and its earlier versions?" => "Excluir esta página e suas versões anteriores?",
+        "This is an earlier version. Save to bring it back." => "Esta é uma versão anterior. Salve para restaurá-la.",
+        "Earlier versions" => "Versões anteriores",
+        _ => return .None,
+    })
 }

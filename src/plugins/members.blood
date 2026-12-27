@@ -31,7 +31,7 @@ pub layer Members: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         if c.on("GET", "/") {
@@ -105,14 +105,15 @@ pub layer Members: cms.Plugin needs { cms.Host } {
 }
 
 /// Texts in Brazilian Portuguese.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("A directory of members who choose to appear in it.", "Uma lista dos membros que escolhem aparecer nela."),
-        ("See the member directory", "Ver a lista de membros"), ("My profile", "Meu perfil"),
-        ("Nobody is listed yet. Members appear here when they turn it on in their profile.", "Ninguém na lista ainda. Os membros aparecem aqui quando ativam essa opção no perfil."),
-        ("Show me in the member directory", "Mostrar-me na lista de membros"),
-        ("Only people who can see the directory see your profile.", "Só quem pode ver a lista vê o seu perfil."),
-        ("What you do, in one line", "O que você faz, em uma linha"), ("About you", "Sobre você"), ("How to reach you", "Como falar com você"),
-        ("Optional. Phone or email you want to share.", "Opcional. Telefone ou email que você queira compartilhar."), ("Website", "Site"),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "A directory of members who choose to appear in it." => "Uma lista dos membros que escolhem aparecer nela.",
+        "See the member directory" => "Ver a lista de membros", "My profile" => "Meu perfil",
+        "Nobody is listed yet. Members appear here when they turn it on in their profile." => "Ninguém na lista ainda. Os membros aparecem aqui quando ativam essa opção no perfil.",
+        "Show me in the member directory" => "Mostrar-me na lista de membros",
+        "Only people who can see the directory see your profile." => "Só quem pode ver a lista vê o seu perfil.",
+        "What you do, in one line" => "O que você faz, em uma linha", "About you" => "Sobre você", "How to reach you" => "Como falar com você",
+        "Optional. Phone or email you want to share." => "Opcional. Telefone ou email que você queira compartilhar.", "Website" => "Site",
+        _ => return .None,
+    })
 }

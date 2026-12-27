@@ -18,7 +18,7 @@ pub layer __Name__: cms.Plugin needs { cms.Host } {
         }
     }
 
-    fn words(locale: str) -> Vec<(str, str)> { if locale == "pt-BR" { pt_br() } else { [] } }
+    fn words(locale: str) -> cms.Dictionary { if locale == "pt-BR" { cms.Dictionary { find: pt_br } } else { cms.no_words() } }
 
     fn routes(mut c: cms.Ctx) -> cms.Reply fails { cms.Stop } {
         if c.on("GET", "/") {
@@ -56,10 +56,11 @@ pub layer __Name__: cms.Plugin needs { cms.Host } {
 }
 
 /// Texts in Brazilian Portuguese: English, translation.
-priv fn pt_br() -> Vec<(str, str)> {
-    [
-        ("__Name__", "__Name__"),
-        ("Say in one sentence what this is for.", "Diga em uma frase para que serve."),
-        ("Add and remove items in __Name__", "Adicionar e remover itens em __Name__"),
-    ]
+priv fn pt_br(text: str) -> Option<str> {
+    .Some(match text {
+        "__Name__" => "__Name__",
+        "Say in one sentence what this is for." => "Diga em uma frase para que serve.",
+        "Add and remove items in __Name__" => "Adicionar e remover itens em __Name__",
+        _ => return .None,
+    })
 }
