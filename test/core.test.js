@@ -173,6 +173,8 @@ test("uploads come back intact, and private ones need an account", async () => {
   const res = await site.mf.dispatchFetch("https://site.test" + url);
   assert.ok(Buffer.from(await res.arrayBuffer()).equals(data));
   assert.match(res.headers.get("content-disposition"), /^attachment/, "HTML is never shown as a page");
+  const { longest } = await site.db.prepare("SELECT max(length(data)) AS longest FROM file_chunks").first();
+  assert.ok(longest < 99_000, "a longer row could not be loaded back from a backup");
   await site.db.prepare("UPDATE files SET members_only = 1 WHERE id = ?").bind(id).run();
   assert.equal((await site.visitor().get(url)).status, 303);
   const big = await admin.request("/files", { method: "POST", body: Buffer.alloc(3_100_000), headers: { "content-type": "text/plain", accept: "application/json" } });

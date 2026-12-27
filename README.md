@@ -15,28 +15,26 @@ Blood is young. Its authors call it an early pre-alpha, warn that new versions m
 
 ## What you need
 
-- macOS or Linux, [Node.js](https://nodejs.org) 22.12 or later, and a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
+- macOS or Linux, [Node.js](https://nodejs.org) 22.19 or later, and a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
 - Blood 0.0.23, with the commands below. It also needs Clang and LLD 16 or later, which provide `wasm-ld`.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
 sh install.sh --version 0.0.23
 ```
 
 ## Put it online
 
+The [deployment guide](docs/deploy.md) goes through every step, from installing the tools to your own domain, email, backups and what to do when something goes wrong. In short:
+
 ```sh
 npm install
 npx wrangler login
 npm run deploy                          # creates the database too, and prints the site's address
-npx wrangler secret put SETUP_CODE      # type any code you like
+npx wrangler secret put SETUP_CODE      # type a long code of your own
 ```
 
-Open the address, enter the same code, and create your account. You are the administrator. The code is not used again after that.
-
-The first deploy writes the database id to `wrangler.jsonc`. Keep that change (commit it).
-
-To use your own domain, add it in the Cloudflare dashboard under the Worker's **Settings → Domains & Routes**, then change **Site address** in the site's settings.
+Open the address, enter the same code, and create your account. You are the administrator.
 
 ## Try it on your computer
 
@@ -79,7 +77,7 @@ Uploads go up to 3 MB each. For files up to 25 MB, turn on R2 storage in `wrangl
 
 Each request also gets 10 ms of processor time. On a test computer a page used 3 to 4 ms, and the first one after a quiet period about 30 ms, most of it spent by the platform itself. Cloudflare tolerates that now and then, but watch for "exceeded CPU" errors in the dashboard after you deploy. That is why passwords are strengthened in the browser and not on the server (see the note in `src/core/auth.blood`), and why logging in needs JavaScript.
 
-Deploys use Wrangler, which Cloudflare still supports. It now also offers a newer tool, `cf`; there is no need to switch.
+Deploys use Wrangler. Cloudflare now recommends a newer tool, `cf`, but existing Wrangler projects can keep using Wrangler, and this one does.
 
 ## Backups
 

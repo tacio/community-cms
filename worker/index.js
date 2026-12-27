@@ -7,7 +7,10 @@ import site from "../build/cms.wasm";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const CHUNK = 900_000; // Base64 of this fits D1's 2 MB row limit.
+// Files in the database are cut into rows of this many bytes. In a backup each row is one SQL command,
+// which D1 accepts only up to 100,000 bytes, and base64 makes the data a third longer.
+const CHUNK = 72_000;
+const ROWS_AT_ONCE = 10;
 const MAX_FORM = 2_000_000;
 
 // ---------- Dates ----------
@@ -80,12 +83,17 @@ const slow = {
     if (storage === "r2") {
       await env.MEDIA.put(id, data);
     } else {
-      const chunks = [];
-      for (let i = 0; i * CHUNK < data.length; i++) {
-        const part = Buffer.from(data.buffer, data.byteOffset + i * CHUNK, Math.min(CHUNK, data.length - i * CHUNK));
-        chunks.push(env.DB.prepare("INSERT INTO file_chunks VALUES (?, ?, ?)").bind(id, i, part.toString("base64")));
+      const file = Buffer.from(data.buffer, data.byteOffset, data.length);
+      const rows = [];
+      for (let i = 0; i * CHUNK < file.length; i++) {
+        rows.push([id, i, file.subarray(i * CHUNK, (i + 1) * CHUNK).toString("base64")]);
       }
-      await env.DB.batch(chunks);
+      const inserts = [];
+      while (rows.length) {
+        const some = rows.splice(0, ROWS_AT_ONCE);
+        inserts.push(env.DB.prepare(`INSERT INTO file_chunks VALUES ${some.map(() => "(?, ?, ?)").join(", ")}`).bind(...some.flat()));
+      }
+      await env.DB.batch(inserts);
     }
     return data.length;
   },
