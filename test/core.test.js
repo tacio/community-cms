@@ -222,3 +222,41 @@ test("a members-only site shows nothing to visitors", async () => {
   assert.match(login.text, /Entrar/);
   assert.ok(!login.text.includes('href="/news"'));
 });
+
+test("the size of the text is kept on the device", async () => {
+  const v = site.visitor();
+  assert.match((await v.get("/login")).text, /<html [^>]*data-text="1"/);
+  assert.equal((await v.post("/text-size", { size: "3", next: "/login?next=/events" })).location, "/login?next=/events");
+  assert.match((await v.get("/login")).text, /<html [^>]*data-text="3"/);
+  assert.equal((await v.post("/text-size", { size: "9", next: "https://evil.example" })).location, "/");
+  assert.match((await v.get("/login")).text, /data-text="1"/);
+});
+
+test("the browser script learns where to go and which field is wrong", async () => {
+  const json = { accept: "application/json" };
+  const v = site.visitor();
+  const wrong = await v.post("/login", { email: "ada@example.com", ...password("nope") }, json);
+  assert.deepEqual([wrong.status, JSON.parse(wrong.text).field], [422, "password"]);
+  assert.ok(JSON.parse(wrong.text).error);
+  assert.equal(JSON.parse((await v.post("/login", { email: "ada", ...password("ada") }, json)).text).field, "email");
+  const right = await v.post("/login", { email: "ada@example.com", next: "/events", ...password("ada") }, json);
+  assert.deepEqual([right.status, right.location, JSON.parse(right.text)], [200, null, { go: "/events" }]);
+  assert.equal((await v.get("/account")).status, 200, "the answer also carried the session");
+  const late = await site.visitor().post("/account", { name: "x" }, json);
+  assert.equal(late.status, 403);
+  assert.match(JSON.parse(late.text).error, /no longer logged in|não está mais conectado/);
+});
+
+test("help is at the end of every page, also on a members-only site", async () => {
+  const v = site.visitor();
+  assert.match((await admin.get("/no-such-page")).text, /<section id=["']help["'][\s\S]*href=["']\/contact["']/);
+  const save = (key, value) => site.db.prepare("INSERT OR REPLACE INTO settings VALUES (?, ?)").bind(key, JSON.stringify(value)).run();
+  await save("site.help_phone", "(212) 555-0100");
+  await save("site.help_whatsapp", "+55 11 91234-5678");
+  await save("site.private", "1");
+  const { text } = await v.get("/login");
+  assert.match(text, /href=["']tel:\+?(55)?2125550100["']/);
+  assert.match(text, /href=["']https:\/\/wa\.me\/5511912345678["']/);
+  assert.doesNotMatch(text, /href=["']\/contact["']/, "the form is not open to strangers here");
+  await site.db.prepare("DELETE FROM settings WHERE key IN ('site.help_phone', 'site.help_whatsapp', 'site.private')").run();
+});

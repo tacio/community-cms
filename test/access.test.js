@@ -65,6 +65,7 @@ test("strangers reach only what is open to them", async () => {
     POST /login
     POST /login/salt
     POST /logout
+    POST /text-size
     GET /register
     POST /register
     GET /verify/{token}

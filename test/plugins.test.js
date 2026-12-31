@@ -221,7 +221,7 @@ test("dates, numbers and spreadsheets follow the language of the site", async ()
   assert.match((await admin.get(event + "/attendees.csv")).text, /Name,Email,/);
   await site.db.prepare("INSERT INTO settings (key, value) VALUES ('site.locale', 'pt-BR') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
   try {
-    assert.match((await admin.get("/polls/new")).text, /<html lang="pt-BR">[^]*data-moment[^>]*dd\/mm\/aaaa/);
+    assert.match((await admin.get("/polls/new")).text, /<html lang="pt-BR"[^>]*>[^]*data-moment[^>]*dd\/mm\/aaaa/);
     const page = (await ana.get(event)).text;
     assert.match(page, /quarta-feira, 1 de maio de 2030, 19:30/);
     assert.match(page, /1\.499 vagas/);

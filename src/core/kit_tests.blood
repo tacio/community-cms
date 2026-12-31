@@ -42,6 +42,14 @@ test "dates" {
     }
 }
 
+test "phone numbers for links" {
+    assert phone("(11) 91234-5678", "pt-BR") == "+5511912345678"
+    assert phone("+351 912 345 678", "pt-BR") == "+351912345678"
+    assert phone("0800 123 4567", "pt-BR") == "08001234567"
+    assert phone("190", "pt-BR") == "190"
+    assert phone("(212) 555-0100", "en") == "2125550100"
+}
+
 test "text is cut between characters" {
     assert clip("ação", 3) == "açã"
     assert count_chars("ação") == 4

@@ -19,6 +19,8 @@ pub enum Stop {
     Denied
     /// A mistake the visitor can fix. The message is shown to them, translated.
     User(str)
+    /// The same, about one field of the form: its name, then the message, which is shown beside it.
+    Field(str, str)
     /// Something is wrong with the site itself. The message goes to the log only.
     Broken(str)
 }

@@ -88,7 +88,7 @@ priv fn read_options(f: cms.Form) -> Vec<str> fails { cms.Stop } {
         let label = kit.clip(line.trim(), 200)
         if !label.is_empty() && !kit.has(out, label) { out.push(label) }
     }
-    if out.len() < 2 || out.len() > 20 { fail .User("Write between 2 and 20 different options.") }
+    if out.len() < 2 || out.len() > 20 { fail .Field("options", "Write between 2 and 20 different options.") }
     out
 }
 
@@ -207,7 +207,7 @@ pub layer Polls: cms.Plugin needs { cms.Host } {
             if !is_open(c, p) { fail .User("This poll is closed.") }
             let sent = c.form().all("option")
             let chosen = choices(c, p)?.filter { o => kit.has(sent, "${o.id}") }
-            if chosen.len() == 0 || (p.multiple == 0 && chosen.len() > 1) { fail .User("Choose an answer.") }
+            if chosen.len() == 0 || (p.multiple == 0 && chosen.len() > 1) { fail .Field("option", "Choose an answer.") }
             let work: Vec<db.Sql> = [db.sql("DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?").int(p.id).int(user)]
             for o in chosen { work.push(db.sql("INSERT INTO poll_votes (poll_id, user_id, option_id) VALUES (?, ?, ?)").int(p.id).int(user).int(o.id)) }
             let _ = db.batch(work)?

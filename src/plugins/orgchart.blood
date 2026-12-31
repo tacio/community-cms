@@ -89,7 +89,7 @@ priv fn save(c: cms.Ctx, id: i64) needs { cms.Host } fails { cms.Stop } {
     }
     let saved = db.sql(sql).text(title).text(kit.join(people, "\n")).text(f.text("details")?).opt_int(f.number("parent", 0, 1_000_000_000)?)
         .opt_int(f.number("position")?).int(id).run()?
-    if saved == 0 { fail .User("A position cannot answer to itself or to one below it. Choose another.") }
+    if saved == 0 { fail .Field("parent", "A position cannot answer to itself or to one below it. Choose another.") }
     c.audit("orgchart.save", title)?
 }
 

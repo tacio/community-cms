@@ -94,7 +94,7 @@ let rows: Vec<Item> = db.sql("SELECT * FROM recipes_items WHERE title = ?").text
 
 1. **Check the permission in every route**, including the `POST` behind a button that is hidden. Hiding is not protection. `npm test` tries every address without permission, and fails if one is open that is not on the lists in `test/access.test.js`. Add yours there only if it is meant to be open.
 2. **Pass values to SQL with `.text(…)`, `.int(…)` and `.flag(…)`**, never inside the SQL string. Blood lets you write `"… $title"` in any string, so this one is easy to get wrong.
-3. **Read forms with `c.form()`**, which enforces lengths and types. Use `fail .User("…")` for mistakes people can fix.
+3. **Read forms with `c.form()`**, which enforces lengths and types. Use `fail .Field("title", "…")` for a mistake in one field, which is shown beside it, and `fail .User("…")` for other mistakes people can fix.
 4. **Write pages with `markup"…"`**, which escapes every value, and use `ui.prose` for Markdown.
 5. **Change data only on `POST`**. The site refuses posts from other sites by itself.
 
@@ -105,6 +105,13 @@ If a template has a mistake, such as an element that is never closed, the page a
 ## Dates and numbers
 
 Show them in the language of the site: `c.date(ms)`, `c.date_time(ms)`, and `c.number(n)`, or `c.tn` for a count with a word. Ask for a date with `ui.moment` and read it with `Form.moment`. A plain `datetime-local` field follows the language of the browser, not of the site.
+
+## Forms and buttons
+
+- Write forms as `<form method="post" class="stack">`, with the fields of `ui`. The browser script sends them without leaving the page: mistakes appear beside their field, and nothing typed is lost. Answer a `POST` with `c.go(…)`. If yours answers with a page instead, add `data-page` to the form.
+- Give every icon a word, and use `button`, `.button` or `ui.action` for things to press. They are at least 44 pixels tall, which matters to people with less steady hands.
+- Use `rem` for sizes and `@container` instead of `@media` for widths, so that the page follows the size of text that the visitor chose.
+- The rules behind these, and a checklist, are in `.agents/skills/ux/`.
 
 ## Limits to keep in mind
 

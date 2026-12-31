@@ -248,6 +248,13 @@ pub fn Ctx.cookie(c: Ctx, name: str) -> str {
     ""
 }
 
+pub const TEXT_SIZES: [str; 3] = ["1", "2", "3"]
+/// The size of text this visitor chose: "1" is the normal one.
+pub fn Ctx.text_size(c: Ctx) -> str {
+    let saved = c.cookie("text")
+    if kit.has(TEXT_SIZES, saved) { saved } else { "1" }
+}
+
 // ---------- Answers ----------
 
 pub fn Ctx.header(mut c: Ctx, name: str, value: str) { c.headers.push((name.clone(), value.clone())) }

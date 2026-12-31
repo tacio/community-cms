@@ -76,11 +76,13 @@ pub fn password_form(c: Ctx, kind: str, url: str, button: str, fields: html.Html
     let new = kind == "new"
     // The password has no name attribute, so it is never submitted.
     markup"""
-    <form method="post" action="$url" data-password="$kind" class="stack" data-short="${c.t("Use at least 10 characters.")}" data-error="${c.t("Something went wrong. Please try again.")}">
+    <form method="post" action="$url" data-password="$kind" class="stack" data-short="${c.t("Use at least 10 characters.")}">
     $fields
-    <label class="field"><span class="label">${c.t("Password")}</span>
-    <input type="password" required ${html.attr_if("minlength", "10", new)} autocomplete="${if new { "new-password" } else { "current-password" }}">
-    ${ui.when(new, markup"<span class='help'>${c.t("At least 10 characters. A few random words work well.")}</span>")}</label>
+    <div class="field" data-reveal="${c.t("Show password")}" data-conceal="${c.t("Hide password")}">
+    <label class="label" for="f-password">${c.t("Password")}</label>
+    <input type="password" id="f-password" required ${html.attr_if("minlength", "10", new)} autocomplete="${if new { "new-password" } else { "current-password" }}">
+    ${ui.when(new, markup"<span class='help'>${c.t("At least 10 characters. A few random words work well.")}</span>")}
+    </div>
     <input type="hidden" name="salt"><input type="hidden" name="key">
     <button>$button</button>
     <noscript class="flash">${c.t("JavaScript is needed to protect your password. Turn it on and try again.")}</noscript>
@@ -93,7 +95,7 @@ priv fn insert_user(c: Ctx, email: str, name: str, status: str, p: NewPassword) 
         INSERT INTO users (email, name, status, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (email) DO NOTHING RETURNING id
         """).text(email).text(name).text(status).text(p.salt).text(p.hash).int(c.now).first()?
-    let .Some(user) = row else { fail .User("There is already an account with this email. Try logging in.") }
+    let .Some(user) = row else { fail .Field("email", "There is already an account with this email. Try logging in.") }
     user.id
 }
 
@@ -155,7 +157,7 @@ pub fn auth_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
         if c.limited("setup:${c.req.ip}", 10, kit.HOUR)? { fail .User(TOO_MANY) }
         let f = c.form()
         let code = c.req.env.setup_code.clone()
-        if code.is_empty() || !kit.same_digest(sha256(f.text("code")?), sha256(code)) { fail .User("The setup code is not right.") }
+        if code.is_empty() || !kit.same_digest(sha256(f.text("code")?), sha256(code)) { fail .Field("code", "The setup code is not right.") }
         let password = new_password(f)?
         let tz = f.text("tz")?
         let site = f.text("site", required: true)?
@@ -200,11 +202,12 @@ pub fn auth_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
             fail .User(TOO_MANY)
         }
         let row: Option<Login> = db.sql("SELECT id, status, password_hash FROM users WHERE email = ?").text(email).first()?
-        let wrong = "The email or password is not right."
-        let .Some(user) = row else { fail .User(wrong) }
+        // Said beside the password, because that is what people mistype most.
+        let wrong = Stop.Field("password", "The email or password is not right.")
+        let .Some(user) = row else { fail wrong.clone() }
         let saved = user.password_hash ?? ""
         // Both sides are digests, so comparing them gives nothing away.
-        if saved.is_empty() || !kit.same_digest(sha256(f.text("key")?), saved) { fail .User(wrong) }
+        if saved.is_empty() || !kit.same_digest(sha256(f.text("key")?), saved) { fail wrong.clone() }
         if user.status == "pending" { fail .User("Your account is waiting for approval.") }
         if user.status == "unverified" { fail .User("Open the link we sent to your email first.") }
         if user.status != "active" { fail .User("This account is suspended.") }

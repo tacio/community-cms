@@ -13,41 +13,144 @@ async function deriveKey(password, salt) {
   return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: ROUNDS }, material, 256));
 }
 
-for (const form of $$("form[data-password]")) {
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const password = form.querySelector('input[type="password"]:not([name])');
-    const isNew = form.dataset.password === "new";
-    if (isNew && password.value.length < 10) return alertIn(form, form.dataset.short);
-    const button = form.querySelector("button:not([type])");
-    button.disabled = true;
-    try {
-      let salt = hex(crypto.getRandomValues(new Uint8Array(16)));
-      if (!isNew) {
-        const res = await fetch("/login/salt", { method: "POST", headers: { accept: "application/json" }, body: new URLSearchParams({ email: form.elements.email.value }) });
-        const data = await res.json();
-        if (!res.ok) return alertIn(form, data.error);
-        salt = data.salt;
-      }
-      form.elements.salt.value = salt;
-      form.elements.key.value = await deriveKey(password.value, salt);
-      form.submit();
-    } catch {
-      alertIn(form, form.dataset.error);
-    } finally {
-      button.disabled = false;
-    }
-  });
+/** Puts what the server needs in the hidden fields. The password itself is never sent. */
+async function protectPassword(form) {
+  const isNew = form.dataset.password === "new";
+  let salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+  if (!isNew) {
+    const res = await fetch("/login/salt", { method: "POST", headers: { accept: "application/json" }, body: new URLSearchParams({ email: form.elements.email.value }) });
+    const data = await res.json();
+    if (!res.ok) throw new Refused(data);
+    salt = data.salt;
+  }
+  form.elements.salt.value = salt;
+  form.elements.key.value = await deriveKey(passwordOf(form).value, salt);
+}
+const passwordOf = (form) => form.querySelector("#f-password");
+
+for (const field of $$("[data-reveal]")) {
+  const input = field.querySelector("input"), button = Object.assign(document.createElement("button"), { type: "button", className: "secondary", textContent: field.dataset.reveal });
+  const row = Object.assign(document.createElement("div"), { className: "with-button" });
+  input.replaceWith(row);
+  row.append(input, button);
+  const show = (on) => { input.type = on ? "text" : "password"; button.textContent = on ? field.dataset.conceal : field.dataset.reveal; };
+  button.addEventListener("click", () => show(input.type === "password"));
+  // Browsers offer to save a password only from a password field.
+  input.form.addEventListener("submit", () => show(false));
+}
+
+// ---------- Forms ----------
+// A form is sent without leaving the page. What is wrong is said beside its field, and nothing typed is lost.
+// Without JavaScript the browser sends it as usual, and the server answers with a page that says what is wrong.
+
+const words = JSON.parse(document.body.dataset.words);
+
+class Refused extends Error {
+  constructor({ error, field }) { super(error); this.field = field; }
 }
 
 function alertIn(form, text) {
   let box = form.querySelector(".flash[role=alert]");
   if (!box) {
-    box = Object.assign(document.createElement("p"), { className: "flash" });
+    box = Object.assign(document.createElement("p"), { className: "flash bad" });
     box.setAttribute("role", "alert");
     form.prepend(box);
   }
   box.textContent = text;
+  box.scrollIntoView({ block: "nearest" });
+}
+
+/** The part of the page that belongs to a control: its label, its options, its help. */
+const areaOf = (control) => (/radio|checkbox/.test(control.type) && control.closest("fieldset")) || control.closest(".field, .check, fieldset") || control;
+
+function clearError(area) {
+  area.querySelector(":scope > .error")?.remove();
+  for (const control of $$("[aria-invalid]", area)) { control.removeAttribute("aria-invalid"); control.removeAttribute("aria-describedby"); }
+}
+
+function errorBeside(control, text) {
+  const area = areaOf(control);
+  clearError(area);
+  const note = Object.assign(document.createElement("span"), { className: "error", id: `error-${control.name || control.id}`, textContent: text });
+  area.append(note);
+  control.setAttribute("aria-invalid", "true");
+  control.setAttribute("aria-describedby", note.id);
+}
+
+function problemWith(control, form) {
+  const v = control.validity;
+  if (control === passwordOf(form) && form.dataset.password === "new" && control.value && control.value.length < 10) return form.dataset.short;
+  if (v.valid) return "";
+  if (v.customError) return control.validationMessage;
+  if (v.valueMissing) return control.type === "radio" ? words.choose : words.missing;
+  return v.typeMismatch && control.type === "email" ? words.email : control.validationMessage;
+}
+
+/** Says everything that is wrong at once, and goes to the first. True when all is well. */
+function check(form) {
+  const wrong = new Map(); // One for each area, because every option of a group is missing at the same time.
+  for (const control of form.elements) {
+    const problem = control.willValidate && problemWith(control, form);
+    if (problem && !wrong.has(areaOf(control))) wrong.set(areaOf(control), [control, problem]);
+  }
+  for (const [control, problem] of wrong.values()) errorBeside(control, problem);
+  wrong.values().next().value?.[0].focus();
+  return !wrong.size;
+}
+
+/** The control that the server's answer is about, when the visitor can see it. */
+function controlNamed(form, name) {
+  const found = name === "password" ? passwordOf(form) : name && form.elements[name];
+  const control = found instanceof RadioNodeList ? found[0] : found;
+  if (control?.type !== "hidden" && !control?.hidden) return control;
+  return control.closest(".field")?.querySelector("input:not([type=hidden], [hidden])");
+}
+
+function leaveTo(path) {
+  const to = new URL(path, location.href), samePage = to.pathname + to.search === location.pathname + location.search;
+  location.href = to;
+  if (samePage) location.reload(); // Changing only the part after the # does not load the page again.
+}
+
+for (const form of $$("form.stack[method=post]:not([data-page])")) {
+  form.noValidate = true; // The browser's own messages disappear by themselves, and are in the browser's language.
+  form.addEventListener("input", (event) => { const area = areaOf(event.target); if (!problemWith(event.target, form)) clearError(area); });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter ?? form.querySelector("button:not([type])");
+    if (button.disabled) return;
+    for (const area of $$(".error", form).map((note) => note.parentElement)) clearError(area);
+    form.querySelector(":scope > .flash[role=alert]")?.remove();
+    if (!check(form)) return;
+    const label = button.textContent;
+    const ready = () => { button.disabled = false; button.textContent = label; };
+    button.disabled = true;
+    button.textContent = words.wait;
+    try {
+      if (form.dataset.password) await protectPassword(form);
+      const res = await fetch(form.getAttribute("action") ?? location.href, { method: "POST", headers: { accept: "application/json" }, body: new URLSearchParams(new FormData(form)) });
+      const data = await res.json();
+      if (!res.ok) throw new Refused(data);
+      addEventListener("pageshow", ready, { once: true }); // For whoever comes back to this page.
+      leaveTo(data.go);
+    } catch (e) {
+      ready();
+      const control = e instanceof Refused && controlNamed(form, e.field);
+      if (control) { errorBeside(control, e.message); control.focus(); } else alertIn(form, e instanceof Refused ? e.message : words.error);
+    }
+  });
+}
+
+// ---------- Size of the text ----------
+
+for (const form of $$(".text-size")) {
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    document.documentElement.dataset.text = event.submitter.value;
+    for (const button of $$("button", form)) button.setAttribute("aria-pressed", String(button === event.submitter));
+    // The answer carries the cookie that keeps the choice.
+    fetch("/text-size", { method: "POST", headers: { accept: "application/json" }, body: new URLSearchParams({ size: event.submitter.value, next: "/" }) });
+  });
 }
 
 // ---------- Uploads ----------

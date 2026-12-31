@@ -54,6 +54,12 @@ npx wrangler secret put RESEND_API_KEY
 npx wrangler secret put EMAIL_FROM       # Riverside Community <site@example.org>
 ```
 
+## Comfortable for everyone
+
+Every page has three sizes of text (**A**, **A+**, **A++**), kept on each device in a cookie, and a **Need help?** block in the same place. Write a phone and a WhatsApp number for it under **Admin → Settings**; the contact form is offered there too while its plugin is on.
+
+The interface follows the rules in [`.agents/skills/ux`](.agents/skills/ux/SKILL.md), written with people over 60 in mind. Coding assistants that read skills can use them to build or review a page.
+
 ## Who can do what
 
 People get permissions through roles. Everyone who visits has what **Visitor** allows, every active account adds what **Member** allows, and other roles add to that. **Moderator** and **Editor** are there to start with; change them, or make your own, under **Admin → Roles**.

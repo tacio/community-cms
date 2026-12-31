@@ -34,19 +34,59 @@ priv fn icon_bell() -> html.Html {
     markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7Zm4 11h4'></path></svg>"
 }
 
+priv fn icon_menu() -> html.Html {
+    markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M4 6h16M4 12h16M4 18h16'></path></svg>"
+}
+priv fn icon_person() -> html.Html {
+    markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM4 21c0-4 3.5-6 8-6s8 2 8 6'></path></svg>"
+}
+priv fn icon_help() -> html.Html {
+    markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7M12 16.8v.1'></path></svg>"
+}
+
+priv fn icon_join() -> html.Html {
+    markup"<svg class='icon' viewBox='0 0 24 24' aria-hidden='true'><path d='M10 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM2 21c0-4 3.5-6 8-6 2 0 3.7.4 5 1.1M19 14v7M15.5 17.5h7'></path></svg>"
+}
+
+/// An icon always comes with its word: not everyone knows what a bell means.
+priv fn tool(url: str, icon: html.Html, label: str) -> html.Html { markup"<a class='tool' href='$url'>$icon<span>$label</span></a>" }
+
+/// Three sizes of text. public/app.js changes the size at once; without it, the page loads again.
+priv fn text_size(c: cms.Ctx) -> html.Html {
+    let now = c.text_size()
+    let names: Vec<(str, str, str)> = [("1", "A", c.t("Normal text")), ("2", "A+", c.t("Larger text")), ("3", "A++", c.t("Largest text"))]
+    let next = if c.req.method != "GET" { "/" } else if c.req.query.is_empty() { c.req.path.clone() } else { "${c.req.path}?${c.req.query}" }
+    let buttons = names.map { n =>
+        markup"<button name='size' value='${n.0}' aria-label='${n.1}: ${n.2}' title='${n.2}' aria-pressed='${if n.0 == now { "true" } else { "false" }}'>${n.1}</button>"
+    }
+    markup"""
+    <form method="post" action="/text-size" class="text-size" role="group" aria-label="${c.t("Text size")}"><input type="hidden" name="next" value="$next">$buttons</form>
+    """
+}
+
+/// Ways to reach a person. The same on every page, always in the same place.
+priv fn help_links(c: cms.Ctx, locked: bool) -> Vec<html.Html> {
+    let out: Vec<html.Html> = []
+    let phone = c.setting("site.help_phone")
+    let whatsapp = c.setting("site.help_whatsapp")
+    if !phone.is_empty() { out.push(markup"<a class='button secondary' href='tel:${kit.phone(phone, c.locale)}'>${c.tv("Call {phone}", [("phone", phone)])}</a>") }
+    if !whatsapp.is_empty() { out.push(markup"<a class='button secondary' href='https://wa.me/${kit.phone(whatsapp, c.locale).replace("+", "")}' rel='noopener'>${c.tv("WhatsApp {phone}", [("phone", whatsapp)])}</a>") }
+    if !locked && c.infos.any({ i => i.id == "contact" }) && c.is_on("contact") { out.push(markup"<a class='button secondary' href='/contact'>${c.t("Write to us")}</a>") }
+    out
+}
 priv fn account_links(c: cms.Ctx, locked: bool) -> html.Html {
-    let search = if locked { none() } else { markup"<a href='/search' aria-label='${c.t("Search")}'>${icon_search()}</a>" }
+    let search = if locked { none() } else { tool("/search", icon_search(), c.t("Search")) }
     if !c.logged_in() {
-        let join = if c.setting("site.registration") == "closed" { none() } else { markup"<a class='button small' href='/register'>${c.t("Join")}</a>" }
-        return markup"$search<a href='/login'>${c.t("Log in")}</a>$join"
+        let join = if c.setting("site.registration") == "closed" { none() } else { tool("/register", icon_join(), c.t("Join")) }
+        return markup"$search${tool("/login", icon_person(), c.t("Log in"))}$join"
     }
     let unread = if c.unread > 99 { "99+" } else { "${c.unread}" }
     let count = if c.unread > 0 { markup"<span class='count'>$unread</span>" } else { none() }
-    let admin = if admin_nav(c).len() > 0 { markup"<a href='/admin'>${c.t("Admin")}</a>" } else { none() }
+    let name = c.t("Notifications")
+    let spoken = if c.unread > 0 { "$name: ${c.tn("{n} unread notification", "{n} unread notifications", c.unread)}" } else { name.clone() }
     markup"""
-    $search<a href="/notifications" class="bell" aria-label="${c.tn("{n} unread notification", "{n} unread notifications", c.unread)}">${icon_bell()}$count</a>
-    $admin
-    <a href="/account">${c.t("Account")}</a>
+    $search<a href="/notifications" class="tool bell" aria-label="$spoken">${icon_bell()}<span>$name</span>$count</a>
+    ${tool("/account", icon_person(), c.t("Account"))}
     """
 }
 
@@ -76,29 +116,36 @@ pub fn page(mut c: cms.Ctx, title: str, body: html.Html, o: PageOptions = PageOp
         for item in cms.menu(mut c)? {
             if item.permission.is_empty() || c.can(item.permission) { nav.push(nav_link(c, item)) }
         }
+        if admin_nav(c).len() > 0 { nav.push(nav_link(c, cms.NavItem { href: "/admin", label: "Admin" })) }
     }
+    let ways = if o.bare { [] } else { help_links(c, locked) }
     let menu_button = if nav.len() == 0 { none() } else {
-        markup"<button class='menu-button' type='button' aria-expanded='false' aria-controls='site-nav'>${c.t("Menu")}</button>"
+        markup"<button class='menu-button' type='button' aria-expanded='false' aria-controls='site-nav'>${icon_menu()}<span>${c.t("Menu")}</span></button>"
     }
     let header = if o.bare { none() } else {
         markup"""
-        $menu_button
-        <nav id="site-nav" class="site-nav" aria-label="${c.t("Main")}">$nav</nav>
-        <div class="account">${account_links(c, locked)}</div>
+        ${text_size(c)}
+        <div class="tools">$menu_button${account_links(c, locked)}${when(ways.len() > 0, tool("#help", icon_help(), c.t("Help")))}</div>
+        ${when(nav.len() > 0, markup"<nav id='site-nav' class='site-nav' aria-label='${c.t("Main")}'>$nav</nav>")}
         """
     }
     let foot = c.setting("site.footer")
     let footer = if o.bare { none() } else {
-        markup"<footer class='site-footer'><div class='wrap'><span>${if foot.is_empty() { name.clone() } else { foot }}</span></div></footer>"
+        let help = when(ways.len() > 0, markup"<section id='help' class='assist' tabindex='-1'><h2>${c.t("Need help?")}</h2><div class='actions'>$ways</div></section>")
+        markup"<footer class='site-footer'><div class='wrap'>$help<span>${if foot.is_empty() { name.clone() } else { foot }}</span></div></footer>"
     }
     let full_title = if title.is_empty() { name.clone() } else { "$title · $name" }
     let about = if tagline.is_empty() { none() } else { markup"<meta name='description' content='$tagline'>" }
     let mark = if logo.is_empty() { none() } else { markup"<img src='$logo' alt=''>" }
     let icon = if logo.is_empty() { "/icon.svg" } else { logo.clone() }
     let message = flash(mut c)
+    let words: Vec<(str, str)> = [
+        ("missing", c.t("Please fill in this field.")), ("choose", c.t("Choose an answer.")), ("email", c.t("Enter a valid email address.")),
+        ("wait", c.t("Please wait…")), ("error", c.t("Something went wrong. Please try again.")),
+    ]
     let whole = markup"""
         <!DOCTYPE html>
-        <html lang="${c.locale}">
+        <html lang="${c.locale}" data-text="${c.text_size()}">
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -109,7 +156,7 @@ pub fn page(mut c: cms.Ctx, title: str, body: html.Html, o: PageOptions = PageOp
         <link rel="stylesheet" href="/theme.css?c=${kit.url_part(c.setting("site.color"))}">
         <script src="/app.js" defer></script>
         </head>
-        <body>
+        <body data-words="${cms.vars_to_json(words)}">
         <a class="skip" href="#content">${c.t("Skip to content")}</a>
         <header class="site-header"><div class="wrap"><a class="brand" href="/">$mark<span>$name</span></a>$header</div></header>
         <main id="content" class="wrap">$message$body</main>

@@ -118,7 +118,7 @@ pub layer Library: cms.Plugin needs { cms.Host } {
                 file = .Some(mine.id.clone())
                 link = path
             } else if link.is_empty() {
-                fail .User("Choose a file or enter a link.")
+                fail .Field("file", "Choose a file or enter a link.")
             }
             let _ = db.sql("INSERT INTO library_items (title, description, folder, url, file_id, members_only, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
                 .text(title).text(description).text(folder).text(link).opt_text(file).flag(members_only).int(c.now).run()?

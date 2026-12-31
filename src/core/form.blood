@@ -18,8 +18,8 @@ priv fn Form.raw(f: Form, name: str) -> str {
 
 pub fn Form.text(f: Form, name: str, rule: TextRule = TextRule {}) -> str fails { Stop } {
     let value = f.raw(name).replace("\r\n", "\n").trim()
-    if rule.required && value.is_empty() { fail .User("Please fill in all the required fields.") }
-    if kit.count_chars(value) > rule.max { fail .User("One of the fields is too long.") }
+    if rule.required && value.is_empty() { fail .Field(name.clone(), "Please fill in all the required fields.") }
+    if kit.count_chars(value) > rule.max { fail .Field(name.clone(), "One of the fields is too long.") }
     value
 }
 
@@ -31,7 +31,7 @@ pub fn Form.number(f: Form, name: str, min: i64 = 0, max: i64 = 1_000_000) -> Op
     let value = f.text(name)?
     if value.is_empty() { return .None }
     let n = std.text.parse_i64(value) ?? min - 1
-    if n < min || n > max { fail .User("One of the numbers is out of range.") }
+    if n < min || n > max { fail .Field(name.clone(), "One of the numbers is out of range.") }
     .Some(n)
 }
 
@@ -52,21 +52,21 @@ pub fn Form.one_of(f: Form, name: str, options: [str]) -> str {
 
 pub fn Form.email(f: Form) -> str fails { Stop } {
     let value = f.text("email", required: true)?.lower()
-    if !kit.is_email(value) { fail .User("Enter a valid email address.") }
+    if !kit.is_email(value) { fail .Field("email", "Enter a valid email address.") }
     value
 }
 
 /// A web address, or nothing.
 pub fn Form.web_address(f: Form, name: str) -> str fails { Stop } {
     let value = f.text(name, max: 1000)?
-    if !value.is_empty() && !kit.is_web_address(value) { fail .User("Enter a full web address, starting with https://") }
+    if !value.is_empty() && !kit.is_web_address(value) { fail .Field(name.clone(), "Enter a full web address, starting with https://") }
     value
 }
 
 /// The address of an uploaded image, or nothing.
 pub fn Form.image(f: Form, name: str) -> str fails { Stop } {
     let value = f.text(name, max: 400)?
-    if !value.is_empty() && kit.safe_path(value) != value { fail .User("Images must be uploaded here, with an address that starts with /files/.") }
+    if !value.is_empty() && kit.safe_path(value) != value { fail .Field(name.clone(), "Images must be uploaded here, with an address that starts with /files/.") }
     value
 }
 
@@ -78,6 +78,6 @@ pub fn Form.moment(f: Form, c: Ctx, name: str) -> Option<i64> needs { Host } fai
     let value = f.text(name)?
     if value.is_empty() { return .None }
     let ms = c.from_local(value)
-    if ms is .None { fail .User("One of the dates is not valid.") }
+    if ms is .None { fail .Field(name.clone(), "One of the dates is not valid.") }
     ms
 }

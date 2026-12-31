@@ -65,7 +65,7 @@ priv fn insert(c: cms.Ctx, e: Event, user: Option<i64>, name: str, email: Option
         WHERE true ON CONFLICT DO NOTHING RETURNING status
         """).int(e.id).opt_int(user).text(name).opt_text(email).opt_text(token_hash).text(a.status).int(a.party).text(a.note).int(c.now).first()?
     let .Some(saved) = row else {
-        fail .User("We already have a response from this email. Use the link you got when you responded, or talk to the organizers.")
+        fail .Field("email", "We already have a response from this email. Use the link you got when you responded, or talk to the organizers.")
     }
     saved.status.clone()
 }
@@ -93,7 +93,7 @@ pub fn change(c: cms.Ctx, e: Event, id: i64, a: Answer) -> str needs { cms.Host 
         WHERE id = ?1 AND NOT (status = 'going' AND ?2 = 'going' AND NOT $fit)
         RETURNING status
         """).int(id).text(a.status).int(a.party).text(a.note).int(c.now).int(e.id).first()?
-    let .Some(saved) = row else { fail .User("There are not enough seats left for that many people. Your earlier response is unchanged.") }
+    let .Some(saved) = row else { fail .Field("party", "There are not enough seats left for that many people. Your earlier response is unchanged.") }
     promote(c, e.id)?
     saved.status.clone()
 }

@@ -76,6 +76,17 @@ pub fn is_digits(s: str) -> bool {
     true
 }
 
+/// A phone number for a link, such as "+5511912345678". A Brazilian number with its area code gets the
+/// country code. Others without a "+", such as 190 or 0800 123 4567, stay as they are.
+pub fn phone(s: str, locale: str) -> str {
+    let digits = ""
+    let bytes = raw(s)
+    for i in 0..bytes.len() { if bytes[i] >= '0' && bytes[i] <= '9' { digits.push(s[i..i + 1]) } }
+    if s.trim().starts_with("+") { return "+$digits" }
+    let brazilian = locale == "pt-BR" && !digits.starts_with("0") && (digits.len() == 10 || digits.len() == 11)
+    if brazilian { "+55$digits" } else { digits }
+}
+
 pub fn is_hex(s: str, length: u64) -> bool {
     if s.len() != length { return false }
     for b in raw(s) {

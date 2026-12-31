@@ -34,6 +34,8 @@ pub fn core_settings() -> Vec<Setting> {
         Setting { key: "site.tagline", label: "Tagline" },
         Setting { key: "site.intro", label: "Welcome text on the home page", kind: .Markdown },
         Setting { key: "site.footer", label: "Footer text" },
+        Setting { key: "site.help_phone", label: "Phone for help", help: "Shown at the end of every page, under “Need help?”" },
+        Setting { key: "site.help_whatsapp", label: "WhatsApp for help", help: "With the area code, such as (11) 91234-5678. Outside Brazil, start with + and the country code." },
         Setting { key: "site.color", label: "Main color", kind: .Color, default: "#1f5fae" },
         Setting { key: "site.logo", label: "Logo", kind: .Image },
         Setting { key: "site.locale", label: "Language", kind: .Select, default: "en", options: locales() },

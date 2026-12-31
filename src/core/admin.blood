@@ -50,7 +50,7 @@ priv fn read_settings(f: Form, defs: Vec<Setting>, prefix: str) -> Vec<(str, str
             .Select => setting_text(f.one_of(name, d.options.map { o => o.0.clone() })),
             .Color => {
                 let color = f.text(name)?.lower()
-                if !color.starts_with("#") || !kit.is_hex(color[1..].clone(), 6) { fail .User("Choose a color.") }
+                if !color.starts_with("#") || !kit.is_hex(color[1..].clone(), 6) { fail .Field(name.clone(), "Choose a color.") }
                 setting_text(color)
             }
             .Image => setting_text(f.image(name)?),
@@ -139,7 +139,7 @@ priv fn people_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop }
             let help = if c.can_email() { c.t("We send the invitation there.") } else { c.t("Optional. You get a link to share.") }
             markup"""
             <section><h2>${c.t("Invite someone")}</h2>
-            <form method="post" action="/admin/invites" class="stack narrow-form">
+            <form method="post" action="/admin/invites" class="stack narrow-form" data-page>
             ${ui.field(c.t("Email"), "email", kind: "email", help: help)}
             ${ui.when(c.can("roles.assign"), ui.select(c.t("Role"), "role", "", options))}
             <button>${c.t("Create invitation")}</button>
@@ -304,7 +304,7 @@ priv fn role_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
         let name = f.text("name", required: true, max: 60)?
         let id = kit.slugify(name)
         if db.sql("INSERT INTO roles (id, name, description) VALUES (?, ?, ?) ON CONFLICT DO NOTHING").text(id).text(name).text(f.text("description")?).run()? == 0 {
-            fail .User("There is already a role with this name.")
+            fail .Field("name", "There is already a role with this name.")
         }
         c.audit("role.create", name)?
         return .Some(c.go("/admin/roles/$id"))
@@ -413,9 +413,9 @@ priv fn settings_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop
         c.must("settings.manage")?
         let f = c.form()
         let values = read_settings(f, core_settings(), "")?
-        if !is_time_zone(f.text("site.tz")?) { fail .User("This time zone does not exist. Use a name such as America/Sao_Paulo.") }
+        if !is_time_zone(f.text("site.tz")?) { fail .Field("site.tz", "This time zone does not exist. Use a name such as America/Sao_Paulo.") }
         let site = std.text.trim_bytes(f.text("site.url", max: 300)?, { b => b == '/' })
-        if !kit.is_web_address(site) || site.split("/").len() != 3 { fail .User("Enter a full web address, starting with https://") }
+        if !kit.is_web_address(site) || site.split("/").len() != 3 { fail .Field("site.url", "Enter a full web address, starting with https://") }
         save_settings(values)?
         c.audit("settings.save")?
         c.flash(c.t("Saved."))

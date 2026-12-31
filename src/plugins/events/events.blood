@@ -97,7 +97,7 @@ priv fn rsvp_fields(c: cms.Ctx, e: Event, current: Rsvp) -> html.Html {
 
 priv fn read_answer(f: cms.Form, e: Event) -> Answer fails { cms.Stop } {
     let status = f.text("answer")?
-    if !kit.has(["going", "maybe", "declined"], status) { fail .User("Choose an answer.") }
+    if !kit.has(["going", "maybe", "declined"], status) { fail .Field("answer", "Choose an answer.") }
     Answer { status, party: f.number("party", 1, e.max_party)? ?? 1, note: f.text("note")? }
 }
 
@@ -230,8 +230,8 @@ priv fn save(c: cms.Ctx, old: Event) -> i64 needs { cms.Host } fails { cms.Stop 
     let title = f.text("title", required: true)?
     let location = f.text("location", max: 300)?
     let ends = f.moment(c, "ends_at")?
-    let .Some(starts) = f.moment(c, "starts_at")? else { fail .User("Please fill in all the required fields.") }
-    if ends is .Some(at) { if at <= starts { fail .User("The event must end after it starts.") } }
+    let .Some(starts) = f.moment(c, "starts_at")? else { fail .Field("starts_at", "Please fill in all the required fields.") }
+    if ends is .Some(at) { if at <= starts { fail .Field("ends_at", "The event must end after it starts.") } }
     let status = f.one_of("status", ["published", "draft", "cancelled"])
     let sql = if old.id == 0 {
         """

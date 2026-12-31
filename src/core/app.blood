@@ -3,7 +3,7 @@ namespace cms
 
 /// Reachable without logging in, even on a members-only site.
 priv fn is_open(path: str) -> bool {
-    if kit.has(["/login", "/login/salt", "/logout", "/setup", "/register", "/forgot"], path) { return true }
+    if kit.has(["/login", "/login/salt", "/logout", "/setup", "/register", "/forgot", "/text-size"], path) { return true }
     path.starts_with("/verify/") || path.starts_with("/invite/") || path.starts_with("/reset/")
 }
 
@@ -83,6 +83,12 @@ priv fn theme(req: Request) -> Reply {
 priv fn core_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
     if c.on("GET", "/") { return .Some(home(mut c)?) }
     if c.on("GET", "/search") { return .Some(search(mut c)?) }
+    if c.on("POST", "/text-size") {
+        let f = c.form()
+        let size = f.one_of("size", TEXT_SIZES)
+        c.header("set-cookie", "text=$size; Path=/; HttpOnly; SameSite=Lax; Max-Age=34560000")
+        return .Some(c.go(kit.safe_path(f.text("next", max: 500)?)))
+    }
     if c.on("POST", "/preview") {
         let _ = c.must_login()?
         return .Some(Reply { body: kit.markdown(c.form().body("text")?).into_str() })
@@ -119,6 +125,19 @@ priv fn answer(mut c: Ctx) -> Reply needs { Host } fails { Stop } {
     plugin_routes(mut c)?
 }
 
+/// `field` is the name of the field that the message is about, or nothing.
+priv fn error_json(field: str, message: str) -> str { "{\"error\":${std.json.encode(message)},\"field\":${std.json.encode(field)}}" }
+
+/// public/app.js sends forms without leaving the page, so that a mistake can be shown beside its field.
+/// It cannot see where an answer leads, so it is told.
+priv fn told(c: Ctx, reply: Reply) -> Reply {
+    if reply.status != 303 || !c.req.accept.contains("application/json") { return reply.clone() }
+    for (name, value) in c.headers {
+        if name == "location" { return Reply { kind: "application/json", body: "{\"go\":${std.json.encode(value)}}" } }
+    }
+    reply.clone()
+}
+
 /// The page, or the JSON, that says why something did not work.
 priv fn explain(mut c: Ctx, why: Stop) -> Reply needs { Host } fails { Stop } {
     // Nothing that a page half did to its answer may leak into this one.
@@ -128,16 +147,22 @@ priv fn explain(mut c: Ctx, why: Stop) -> Reply needs { Host } fails { Stop } {
         let from = if c.req.query.is_empty() { c.req.path.clone() } else { "${c.req.path}?${c.req.query}" }
         return c.go("/login?next=${kit.url_part(if c.req.method == "GET" { from } else { "/" })}")
     }
+    // Whoever was logged out while writing keeps the text on the screen, and needs to know what to do.
+    if why is .Denied && !c.logged_in() {
+        return Reply { status: 403, kind: "application/json", body: error_json("", c.t("You are no longer logged in. Log in on another tab, then come back here and send again.")) }
+    }
+    let field = if why is .Field(name, _) { name.clone() } else { "" }
     let (status, title, text): (u64, str, str) = match why {
         .Denied => (403, "No access", "Your account does not have permission to do this."),
         .NotFound => (404, "Not found", "This page does not exist, or it was removed."),
         .User(message) => (422, "That did not work", message.clone()),
+        .Field(_, message) => (422, "That did not work", message.clone()),
         .Broken(detail) => {
             log("${c.req.method} ${c.req.path}: $detail")
             (500, "Something went wrong", "It is not your fault. Please try again in a moment.")
         }
     }
-    if json { return Reply { status, kind: "application/json", body: "{\"error\":${std.json.encode(c.t(text))}}" } }
+    if json { return Reply { status, kind: "application/json", body: error_json(field, c.t(text)) } }
     let back = if status == 422 { markup"<a href='${c.req.path}' data-back>${c.t("Go back and try again")}</a>" } else {
         markup"<a href='/'>${c.t("Go to the home page")}</a>"
     }
@@ -190,7 +215,8 @@ priv fn serve(head: [u8], body: [u8]) needs { Host } {
     try {
         let c = start(move req, std.text.from_utf8_lossy(body))?
         let reply = try { answer(mut c)? } catch { why => explain(mut c, why)? }
-        send_reply(reply, c.headers, secure)
+        let last = told(c, reply)
+        send_reply(last, c.headers.filter { h => last.status == 303 || h.0 != "location" }, secure)
     } catch {
         Stop.Broken(detail) => {
             log(detail)
