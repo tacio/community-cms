@@ -183,6 +183,21 @@ test("uploads come back intact, and private ones need an account", async () => {
   assert.equal(nobody.status, 403);
 });
 
+test("the longest text fits in a form, and larger forms are refused unread", async () => {
+  assert.equal((await admin.post("/preview", { text: "\u{1F600}".repeat(50_000) })).status, 200);
+  assert.equal((await site.visitor().post("/search", { text: "x".repeat(700_000) })).status, 413);
+});
+
+test("a backup can be loaded back: no table comes before one that it refers to", async () => {
+  const { results } = await site.db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY rowid").all();
+  const seen = new Set();
+  for (const { name, sql } of results) {
+    seen.add(name);
+    for (const [, other] of sql.matchAll(/REFERENCES (\w+)/g)) assert.ok(seen.has(other), `${name} refers to ${other}`);
+  }
+  assert.ok(seen.has("rsvps"));
+});
+
 test("text from people cannot run scripts", async () => {
   const { text } = await admin.post("/preview", { text: "<script>alert(1)</script> [x](javascript:alert(1)) **ok**" });
   assert.ok(!/<script|href="javascript/i.test(text) && text.includes("<strong>ok</strong>"));

@@ -2,7 +2,7 @@
 
 At the end you have a site on Cloudflare's free plan, with no payment method needed. The first six steps are done once; after that, an update is [three commands](#updating-the-site).
 
-Checked on 27 December 2026 against the official documentation, with Wrangler 4.177.0 and Blood 0.0.23. The steps on your own computer were tried on Ubuntu, including loading a backup with an uploaded file into an empty local database. The steps that need a Cloudflare or Resend account, and the ones for other systems, come from the documentation and were not run.
+Checked on 27 December 2026 against the official documentation, with Wrangler 4.177.0. Tried again with Blood 0.0.28 on 31 December. The steps on your own computer were tried on Ubuntu, including loading a backup with an uploaded file into an empty local database. The steps that need a Cloudflare or Resend account, and the ones for other systems, come from the documentation and were not run.
 
 1. [Install the tools](#1-install-the-tools)
 2. [Try it on your computer](#2-try-it-on-your-computer)
@@ -41,11 +41,11 @@ wasm-ld --version
 
 If `wasm-ld` is not found on Ubuntu or Debian, it may have a number at the end, such as `wasm-ld-18`. In that case, run `export WASM_LD=wasm-ld-18` before you build.
 
-**Blood 0.0.23.** Newer versions exist, but this project is made for this one, and Blood still changes in ways that break existing code. Run this in any folder:
+**Blood 0.0.28.** Use exactly this version, because Blood still changes in ways that break existing code. To move to a newer one, see [Upgrading Blood](upgrading-blood.md). Run this in any folder:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-sh install.sh --version 0.0.23
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
@@ -244,7 +244,7 @@ To watch the site's log while you repeat the problem, run `npx wrangler tail`. E
 | "The setup code is not right" | Run `npx wrangler secret put SETUP_CODE` again with a new code. |
 | "Too many attempts" | Wait: an hour for the setup code, some minutes for the rest. |
 | Links in emails point to the old address | Change **Site address** in **Admin → Settings**. |
-| "Something went wrong" on a page | The log says what failed. If it began with a deploy, [go back](#going-back-to-an-earlier-version) first and investigate later. |
+| "Something went wrong" or "The site is not available right now" | The log says what failed, and on which page. If it began with a deploy, [go back](#going-back-to-an-earlier-version) first and investigate later. |
 | Error 1027, or the whole site fails until midnight UTC | A daily limit of the free plan ran out. See the limits in the [README](../README.md#free-plan-limits). |
 | "Exceeded CPU" in the dashboard, often | The free plan's 10 ms are not enough. The paid plan, from 5 dollars a month, gives far more. |
 
@@ -261,4 +261,4 @@ If you turned on R2, empty and delete its bucket in the dashboard. Files left th
 
 ## Sources
 
-Cloudflare: [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [prices](https://developers.cloudflare.com/workers/platform/pricing/), [automatic creation of the database](https://developers.cloudflare.com/changelog/post/2025-10-24-automatic-resource-provisioning/), [custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/), [`workers.dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/), [rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/), [D1 limits](https://developers.cloudflare.com/d1/platform/limits/), [D1 time travel](https://developers.cloudflare.com/d1/reference/time-travel/), [log retention](https://developers.cloudflare.com/observability/pricing/), [`cf` for Wrangler users](https://developers.cloudflare.com/cf/wrangler/). Resend: [domains on Cloudflare](https://resend.com/docs/knowledge-base/cloudflare), [prices](https://resend.com/docs/knowledge-base/what-is-resend-pricing). Blood: [README](https://github.com/anomalyco/blood#get-started), [build targets](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md).
+Cloudflare: [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) and [prices](https://developers.cloudflare.com/workers/platform/pricing/), [automatic creation of the database](https://developers.cloudflare.com/changelog/post/2025-10-24-automatic-resource-provisioning/), [custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/), [`workers.dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/), [rollbacks](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/), [D1 limits](https://developers.cloudflare.com/d1/platform/limits/), [D1 time travel](https://developers.cloudflare.com/d1/reference/time-travel/), [log retention](https://developers.cloudflare.com/observability/pricing/), [`cf` for Wrangler users](https://developers.cloudflare.com/cf/wrangler/). Resend: [domains on Cloudflare](https://resend.com/docs/knowledge-base/cloudflare), [prices](https://resend.com/docs/knowledge-base/what-is-resend-pricing). Blood: [README](https://github.com/anomalyco/blood#get-started), [build targets](https://github.com/anomalyco/blood/blob/v0.0.28/docs/targets.md).

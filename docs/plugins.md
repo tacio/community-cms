@@ -92,7 +92,7 @@ let rows: Vec<Item> = db.sql("SELECT * FROM recipes_items WHERE title = ?").text
 
 ## Rules that keep the site safe
 
-1. **Check the permission in every route**, including the `POST` behind a button that is hidden. Hiding is not protection.
+1. **Check the permission in every route**, including the `POST` behind a button that is hidden. Hiding is not protection. `npm test` tries every address without permission, and fails if one is open that is not on the lists in `test/access.test.js`. Add yours there only if it is meant to be open.
 2. **Pass values to SQL with `.text(…)`, `.int(…)` and `.flag(…)`**, never inside the SQL string. Blood lets you write `"… $title"` in any string, so this one is easy to get wrong.
 3. **Read forms with `c.form()`**, which enforces lengths and types. Use `fail .User("…")` for mistakes people can fix.
 4. **Write pages with `markup"…"`**, which escapes every value, and use `ui.prose` for Markdown.

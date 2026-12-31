@@ -8,7 +8,7 @@ The server side is written in [Blood](https://github.com/anomalyco/blood) and co
 
 Blood is young. Its authors call it an early pre-alpha, warn that new versions may break existing code, and say not to use its cryptography in production. So:
 
-- This project stays on Blood 0.0.23 (`toolchain` in `package.blood`). Move to a newer version only with time to fix and test.
+- This project names the exact Blood version it uses, 0.0.28 (`toolchain` in `package.blood`). [Upgrading Blood](docs/upgrading-blood.md) says how to move to a newer one, and when it is urgent.
 - The site does not use Blood's cryptography. Random codes and digests come from Cloudflare's own functions.
 - The compiled site serves one visitor at a time, and its memory is erased before the next one. So even a memory error in Blood should not show one person's data to another. `npm test` checks that nothing stays behind.
 - Keep backups, and try changes on your computer before you deploy.
@@ -16,11 +16,11 @@ Blood is young. Its authors call it an early pre-alpha, warn that new versions m
 ## What you need
 
 - macOS or Linux, [Node.js](https://nodejs.org) 22.19 or later, and a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
-- Blood 0.0.23, with the commands below. It also needs Clang and LLD 16 or later, which provide `wasm-ld`.
+- Blood 0.0.28, with the commands below. It also needs Clang and LLD 16 or later, which provide `wasm-ld`.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-sh install.sh --version 0.0.23
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install.sh --version 0.0.28
 ```
 
 ## Put it online

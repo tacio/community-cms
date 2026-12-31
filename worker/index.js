@@ -11,7 +11,9 @@ const decoder = new TextDecoder();
 // which D1 accepts only up to 100,000 bytes, and base64 makes the data a third longer.
 const CHUNK = 72_000;
 const ROWS_AT_ONCE = 10;
-const MAX_FORM = 2_000_000;
+// The longest text the site accepts is 50,000 characters, which a form can write in 12 bytes each.
+// Reading more would spend a whole request's processor time on something that is refused anyway.
+const MAX_FORM = 700_000;
 
 // ---------- Dates ----------
 
@@ -161,6 +163,13 @@ class Site {
     this.waiting = { cms_handle: WebAssembly.promising(exports.cms_handle), cms_scheduled: WebAssembly.promising(exports.cms_scheduled) };
   }
 
+  /** Why the Blood code stopped. The engine only says "unreachable". */
+  reason() {
+    const at = this.exports.__blood_last_trap_ptr() >>> 0;
+    const kind = at ? new DataView(this.exports.memory.buffer).getUint32(at, true) : 0;
+    return STOPS[kind] ?? `reason ${kind}`;
+  }
+
   view(at, length) { return new Uint8Array(this.exports.memory.buffer, at >>> 0, length >>> 0); }
 
   /** Copies the inputs in, as pairs of address and length. */
@@ -185,6 +194,11 @@ class Site {
   }
 }
 
+/** Blood's own numbers for why it stops, which may change with its version. */
+const STOPS = [
+  "unknown", "a number too large", "division by zero", "a shift out of range", "a place outside a list", "a broken requirement",
+  "a broken promise", "out of memory", "too many steps", "a failed check", "text cut inside a character", "out of memory",
+];
 const MAX_IDLE = 8;
 const MAX_MEMORY = 4 * 1024 * 1024;
 const idle = [];
@@ -194,7 +208,12 @@ let clean;
 async function run(entry, inputs, scope) {
   const instance = idle.pop() ?? new Site();
   instance.scope = scope;
-  await instance.waiting[entry](...instance.place(inputs)); // After an error the instance is not kept.
+  try {
+    await instance.waiting[entry](...instance.place(inputs));
+  } catch (e) {
+    // Blood does not let an instance continue after this, so it is not kept.
+    throw new Error(`The Blood code stopped: ${instance.reason()}`, { cause: e });
+  }
   const { answer } = instance;
   instance.rest();
   return answer;
@@ -231,7 +250,7 @@ export default {
       const body = answer.file ? await openFile(answer, env) : answer.body;
       return new Response(request.method === "HEAD" || answer.status === 303 ? null : body, { status: answer.status, headers: answer.headers });
     } catch (e) {
-      console.error(e);
+      console.error(request.method, new URL(request.url).pathname.replace(/[\w-]{32,}/g, "…"), e); // Links with a code stay out of the log.
       return new Response(DOWN, { status: 500, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
     }
   },
