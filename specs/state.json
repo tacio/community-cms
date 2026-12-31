@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "active_feature": null,
+  "features": {},
+  "drift": [],
+  "log": [
+    {
+      "at": "2026-12-31T17:28:17Z",
+      "event": "init"
+    }
+  ]
+}

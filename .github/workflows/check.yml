@@ -1,0 +1,44 @@
+# The same checks as on your computer: npm run check, npm test, and that new plugins still work.
+name: Check
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Change both when `toolchain` changes in package.blood. The digest is in the release's SHA256SUMS.txt.
+      BLOOD_VERSION: 0.0.28
+      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Blood, and the linker it needs
+        run: |
+          grep -qF "toolchain: \"$BLOOD_VERSION\"" package.blood
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 -o blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  blood.tar.gz" | sha256sum --check -
+          mkdir blood
+          tar -xzf blood.tar.gz -C blood
+          dirname "$(find "$PWD/blood" -name blood -type f | head -n 1)" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - name: A new plugin compiles
+        run: npm run new-plugin -- recipes && node scripts/build.js

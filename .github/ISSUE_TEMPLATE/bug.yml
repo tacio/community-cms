@@ -1,0 +1,29 @@
+name: Something is wrong
+description: A page, a form or a command does not do what it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove names, emails, addresses and codes of real people from texts and screenshots.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it?
+      description: The page, who was logged in (nobody, a member, an administrator), and each step.
+    validations: { required: true }
+  - type: input
+    id: where
+    attributes:
+      label: Where?
+      description: Online or on your computer, the browser, the language of the site, and the size of text (A, A+, A++).
+  - type: textarea
+    id: log
+    attributes:
+      label: The log, if a page said "Something went wrong"
+      description: From `npm run dev`, or from `npx wrangler tail`.
+      render: text

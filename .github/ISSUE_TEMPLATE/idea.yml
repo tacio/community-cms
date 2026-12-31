@@ -1,0 +1,19 @@
+name: An idea
+description: Something the site could do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Who needs it, and to do what?
+      description: Describe the situation before the solution. ROADMAP.md lists what is already planned.
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: What could the site do?
+  - type: dropdown
+    id: where
+    attributes:
+      label: Could it be a plugin?
+      options: ["Yes, a new plugin", "It changes a plugin that exists", "It changes the core", "I don't know"]

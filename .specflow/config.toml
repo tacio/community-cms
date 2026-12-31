@@ -1,0 +1,43 @@
+# specflow configuration. See docs in the specflow plugin.
+# Paths are globs relative to the repository root (`**/x` = at any depth).
+#
+# [paths], [approvals] and [scope] decide what needs your approval and what the
+# agent may write, so specflow refuses agent edits to them. Change them yourself,
+# or (later) with /specflow:tune.
+
+[paths]
+# Implementation paths: written only after `go`, while a task is in progress.
+protected       = ["src/**", "worker/**", "public/**", "test/**", "scripts/**", "package.blood", "package.lock", "package.json", "package-lock.json", "wrangler.jsonc"]
+# Always writable, even inside protected (specs/** is always writable).
+always_writable = ["docs/**", "README.md", "CHANGELOG.md"]
+# Treated like risk paths; also trigger the security reviewer (M3).
+security_paths  = ["worker/**", "src/core/auth.blood", "src/core/rbac.blood", "src/core/ctx.blood", "src/core/host.blood", "src/core/files.blood", "test/access.test.js"]
+
+[approvals]
+preset     = "node"
+go         = "risk"        # "risk": auto-go for low-risk features (M2) | "always"
+risk_paths = ["package.blood", "package.lock", "package.json", "package-lock.json", "wrangler.jsonc", ".github/**"]
+risk_tags  = ["schema", "api", "security"]
+remind          = "once-per-session"
+min_evidence    = 5
+fix_window_days = 14
+
+[scope]
+out_of_touches = "warn"    # writes outside the task's `touches`: warn and log
+risk_paths     = "block"   # ...unless they hit a risk path: "block" | "warn"
+
+[checks]                   # layered verification (M2/M3); fill in your commands
+changed = "npm run check"
+focused = "node scripts/build.js && blood test"
+full    = "npm run check && npm test"
+
+[format]                   # PostToolUse formatter by glob (M4), e.g. "*.rs" = "rustfmt {path}"
+
+[git]
+commit_per_task = true
+allow_push      = false
+commit_prefix   = "{task}: "
+
+[ideas]
+file       = "docs/IDEAS.md"
+stale_days = 90

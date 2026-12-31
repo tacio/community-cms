@@ -1,8 +1,17 @@
 # Community CMS
 
+[![Check](https://github.com/tacio/community-cms/actions/workflows/check.yml/badge.svg)](https://github.com/tacio/community-cms/actions/workflows/check.yml)
+
 A small website for a community: pages, news, events with attendance confirmation, forum, polls, document library, member directory, org chart and contact form. Each of those is a plugin you can turn off, and you can add your own.
 
 The server side is written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly. It runs on Cloudflare Workers with a D1 database, inside the free plan, with no payment method needed. The site is available in English and Brazilian Portuguese.
+
+<p>
+  <img src="docs/images/home.png" width="70%" alt="The home page of an invented community, with news, forum topics, upcoming events and a poll">
+  <img src="docs/images/phone.png" width="25%" alt="An event on a phone, with the largest of the three sizes of text">
+</p>
+
+[Put it online](#put-it-online) · [Write a plugin](docs/plugins.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Before you use it for real
 
@@ -110,6 +119,12 @@ Cloudflare also lets you return the database to any moment in the last 7 days: `
 
 Database changes are applied by themselves the first time the new version is opened.
 
+[CONTRIBUTING.md](CONTRIBUTING.md) says what a change needs, and [AGENTS.md](AGENTS.md) has the instructions for coding agents.
+
 ## Personal data
 
 People can delete their own account. That erases their name, email, profile, votes and event responses, and leaves what they wrote without a name. The site sets only the cookies it needs to work, and loads nothing from other companies unless someone embeds an outside image. Polls never show who voted for what, but the database does keep it, so that people can change their vote.
+
+## License
+
+[MIT](LICENSE). The fonts in `public/fonts/` are Atkinson Hyperlegible Next, under their own [license](public/fonts/LICENSE.txt).

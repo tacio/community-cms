@@ -11,7 +11,7 @@
     "new-plugin": "node scripts/new-plugin.js",
     "backup": "wrangler d1 export DB --remote --output backup.sql"
   },
-  "license": "UNLICENSED",
+  "license": "MIT",
   "devDependencies": {
     "@fontsource-variable/atkinson-hyperlegible-next": "^6.0.0",
     "miniflare": "^5.20261217.1",

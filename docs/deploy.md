@@ -93,6 +93,8 @@ git add wrangler.jsonc
 git commit -m "Add the database id"
 ```
 
+Leave it out of pull requests to this project, because nobody else can deploy with your database.
+
 > If the account already has a D1 database called `community-cms`, change `database_name` in `wrangler.jsonc` before you deploy, so that two sites do not share it.
 
 ## 5. Claim the site
