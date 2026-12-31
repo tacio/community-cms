@@ -87,7 +87,7 @@ pub fn admin_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop } {
         let open = todo.filter { i => i.count > 0 }
         let title = c.t("Overview")
         let body = if open.len() == 0 { ui.empty(c.t("Nothing needs your attention.")) } else {
-            markup"<ul class='list'>${open.map { i => markup"<li><a href='${i.href}'>${c.t(i.label)}</a>${ui.badge("${i.count}", "warn")}</li>" }}</ul>"
+            markup"<ul class='list'>${open.map { i => markup"<li><a href='${i.href}'>${c.t(i.label)}</a>${ui.badge(c.number(i.count), "warn")}</li>" }}</ul>"
         }
         return .Some(ui.admin_page(mut c, title, markup"${ui.heading(title)}$body")?)
     }
@@ -433,7 +433,7 @@ priv fn settings_routes(mut c: Ctx) -> Option<Reply> needs { Host } fails { Stop
             let image = ui.when(f.mime.starts_with("image/"), markup"<img src='$url' alt='' loading='lazy'>")
             let delete = ui.action("/admin/files/${f.id}/delete", c.t("Delete"), kind: "link", confirm: c.t("Delete this file? Pages that use it will show a gap."))
             markup"""
-            <li><div class="file">$image<div><a href="$url">${f.name}</a><br><span class="meta">$url · ${(f.size + 1023) / 1024} KB · ${ui.date(c, f.created_at)}</span></div></div>$delete</li>
+            <li><div class="file">$image<div><a href="$url">${f.name}</a><br><span class="meta">$url · ${c.number((f.size + 1023) / 1024)} KB · ${ui.date(c, f.created_at)}</span></div></div>$delete</li>
             """
         }
         return .Some(ui.admin_page(mut c, title, markup"""

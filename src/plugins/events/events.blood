@@ -206,8 +206,8 @@ priv fn form(c: cms.Ctx, e: Event) -> html.Html needs { cms.Host } {
     <form method="post" class="stack">
     ${ui.field(c.t("Title"), "title", value: e.title.clone(), required: true)}
     <div class="pair">
-    ${ui.field(c.t("Starts"), "starts_at", kind: "datetime-local", value: if new { "" } else { c.to_local(e.starts_at) }, required: true, help: c.tz.clone())}
-    ${ui.field(c.t("Ends"), "ends_at", kind: "datetime-local", value: local(c, e.ends_at), help: c.t("Optional"))}
+    ${ui.moment(c, c.t("Starts"), "starts_at", value: if new { "" } else { c.to_local(e.starts_at) }, required: true, help: c.tz.clone())}
+    ${ui.moment(c, c.t("Ends"), "ends_at", value: local(c, e.ends_at), help: c.t("Optional"))}
     </div>
     ${ui.field(c.t("Place or link"), "location", value: e.location.clone(), max: 300)}
     ${ui.editor(c, c.t("Description"), "body", value: e.body.clone())}
@@ -217,7 +217,7 @@ priv fn form(c: cms.Ctx, e: Event) -> html.Html needs { cms.Host } {
     ${ui.field(c.t("Seats"), "capacity", kind: "number", least: .Some(1), value: if e.capacity is .Some(n) { "$n" } else { "" }, help: c.t("Empty means no limit. After that, people join a waitlist."))}
     ${ui.field(c.t("Largest group per response"), "max_party", kind: "number", least: .Some(1), most: .Some(20), value: "${e.max_party}")}
     </div>
-    ${ui.field(c.t("Respond until"), "deadline", kind: "datetime-local", value: local(c, e.deadline), help: c.t("Empty means until it starts."))}
+    ${ui.moment(c, c.t("Respond until"), "deadline", value: local(c, e.deadline), help: c.t("Empty means until it starts."))}
     ${ui.select(c.t("Status"), "status", e.status, states)}
     <button>${c.t("Save")}</button>
     </form>
@@ -340,7 +340,7 @@ priv fn attendees_page(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { c
         ui.table([c.t("Name"), c.t("Response"), c.t("People"), c.t("Note"), c.t("Check-in")], lines)
     }
     let title = c.t("Responses")
-    let totals = c.tv("{going} confirmed, {arrived} arrived", [("going", "${e.seats_taken}"), ("arrived", "$arrived")])
+    let totals = c.tv("{going} confirmed, {arrived} arrived", [("going", c.number(e.seats_taken)), ("arrived", c.number(arrived))])
     ui.page(mut c, title, markup"""
         ${ui.heading(title, sub: markup"<a href='/events/${e.id}'>${e.title}</a> · $totals",
             actions: ui.when(manager, ui.link_button("/events/${e.id}/attendees.csv", c.t("Download spreadsheet"), true)))}
@@ -353,12 +353,13 @@ priv fn attendees_csv(mut c: cms.Ctx) -> cms.Reply needs { cms.Host } fails { cm
     let e = load(c)?
     // The mark at the start tells spreadsheet programs that the text is UTF-8.
     let out = "\u{feff}"
-    out.push(kit.csv_row([c.t("Name"), c.t("Email"), c.t("Response"), c.t("People"), c.t("Note"), c.t("Check-in")]))
+    let sep = cms.punctuation(c.locale).cells
+    out.push(kit.csv_row([c.t("Name"), c.t("Email"), c.t("Response"), c.t("People"), c.t("Note"), c.t("Check-in")], sep))
     for r in attendees(e.id)? {
         let at = local(c, r.checked_in_at).replace("T", " ")
         let name = r.name.clone() ?? ""
         let email = r.email.clone() ?? ""
-        out.push(kit.csv_row([name, email, c.t(answer_label(r.status)), "${r.party}", r.note.clone(), at]))
+        out.push(kit.csv_row([name, email, c.t(answer_label(r.status)), "${r.party}", r.note.clone(), at], sep))
     }
     c.header("content-disposition", "attachment; filename=\"event-${e.id}.csv\"")
     cms.text_reply("text/csv; charset=utf-8", move out)

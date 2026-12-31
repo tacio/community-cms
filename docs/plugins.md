@@ -102,6 +102,10 @@ Each request starts from scratch: who is visiting and what they may do is read f
 
 If a template has a mistake, such as an element that is never closed, the page answers "Something went wrong" and the log says where the template starts.
 
+## Dates and numbers
+
+Show them in the language of the site: `c.date(ms)`, `c.date_time(ms)`, and `c.number(n)`, or `c.tn` for a count with a word. Ask for a date with `ui.moment` and read it with `Form.moment`. A plain `datetime-local` field follows the language of the browser, not of the site.
+
 ## Limits to keep in mind
 
 A request gets 10 ms of processor time on the free plan. Waiting for the database is free, so let SQL do the work, use `LIMIT`, and add an index for what you filter by. Each trip to the database has a cost, so group statements with `db.batch`; the site's own pages make two trips, one of them for the settings and the session, and only two admin pages make more. Avoid `LIKE` for search, since D1 refuses patterns over 50 bytes; use `instr` as the other plugins do.

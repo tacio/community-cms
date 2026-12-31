@@ -173,7 +173,7 @@ pub layer Polls: cms.Plugin needs { cms.Host } {
                 ${ui.text_area(c.t("Options, one per line"), "options", rows: 5, required: true)}
                 ${ui.check(c.t("People can choose more than one"), "multiple", false)}
                 ${ui.select(c.t("Show results"), "results", "voted", results)}
-                ${ui.field(c.t("Closes"), "closes_at", kind: "datetime-local", help: c.t("Empty means you close it by hand."))}
+                ${ui.moment(c, c.t("Closes"), "closes_at", help: c.t("Empty means you close it by hand."))}
                 ${ui.audience(c, 1)}
                 ${ui.check(c.t("Notify all members"), "notify", false)}
                 <button>${c.t("Create poll")}</button>

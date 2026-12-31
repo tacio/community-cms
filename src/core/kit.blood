@@ -56,6 +56,18 @@ pub fn url_part(s: str) -> str {
 pub fn json_ids(ids: Vec<i64>) -> str { std.json.encode(ids) }
 pub fn json_texts(list: Vec<str>) -> str { std.json.encode(list) }
 
+/// Separates the digits in groups of three: 1234567 becomes "1,234,567".
+pub fn group(n: i64, sep: str) -> str {
+    let digits = "$n"
+    let first: u64 = if n < 0 { 1 } else { 0 }
+    let out = ""
+    for i in 0..digits.len() {
+        if i > first && (digits.len() - i) % 3 == 0 { out.push(sep) }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
 pub fn is_digits(s: str) -> bool {
     if s.len() == 0 || s.len() > 15 { return false }
     for b in raw(s) {
@@ -164,15 +176,15 @@ pub fn is_email(s: str) -> bool {
 // ---------- Spreadsheets ----------
 
 /// One line of a CSV file. Text that a spreadsheet would run as a formula is defused.
-pub fn csv_row(cells: Vec<str>) -> str {
+pub fn csv_row(cells: Vec<str>, sep: str = ",") -> str {
     let out = ""
     for i in 0..cells.len() {
-        if i > 0 { out.push(",") }
+        if i > 0 { out.push(sep) }
         let cell = cells[i].clone()
         if cell.starts_with("=") || cell.starts_with("+") || cell.starts_with("-") || cell.starts_with("@") || cell.starts_with("\t") || cell.starts_with("\r") {
             cell = "'$cell"
         }
-        if cell.contains("\"") || cell.contains(",") || cell.contains("\n") || cell.contains("\r") {
+        if cell.contains("\"") || cell.contains(sep) || cell.contains("\n") || cell.contains("\r") {
             cell = "\"${cell.replace("\"", "\"\"")}\""
         }
         out.push(cell)

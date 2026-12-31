@@ -211,3 +211,22 @@ test("org chart: the tree, moving, deleting and who may see it", async () => {
   assert.ok(!(await visitor.get("/")).text.includes("/orgchart"));
   assert.equal((await ana.get("/orgchart")).status, 200);
 });
+
+test("dates, numbers and spreadsheets follow the language of the site", async () => {
+  const event = await newEvent({ starts_at: "2030-05-01T19:30", capacity: 1500 });
+  await ana.post(event + "/rsvp", { answer: "going", party: 1, note: "a;b" });
+  const poll = await admin.get("/polls/new");
+  assert.match(poll.text, /data-moment[^>]*mm\/dd\/yyyy/);
+  assert.match((await ana.get(event)).text, /1,499 seats left/);
+  assert.match((await admin.get(event + "/attendees.csv")).text, /Name,Email,/);
+  await site.db.prepare("INSERT INTO settings (key, value) VALUES ('site.locale', 'pt-BR') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+  try {
+    assert.match((await admin.get("/polls/new")).text, /<html lang="pt-BR">[^]*data-moment[^>]*dd\/mm\/aaaa/);
+    const page = (await ana.get(event)).text;
+    assert.match(page, /quarta-feira, 1 de maio de 2030, 19:30/);
+    assert.match(page, /1\.499 vagas/);
+    assert.match((await admin.get(event + "/attendees.csv")).text, /Nome;Email;[^]*;"a;b";/);
+  } finally {
+    await site.db.prepare("UPDATE settings SET value = 'en' WHERE key = 'site.locale'").run();
+  }
+});

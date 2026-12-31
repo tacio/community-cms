@@ -195,6 +195,21 @@ button.link { background: none; border: 0; padding: 0; color: var(--link); font-
 .filters { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.5rem; }
 .filters > input { flex: 1 1 12rem; width: auto; }
 .filters > select { width: auto; flex: 0 1 auto; max-width: 100%; }
+.moment { position: relative; display: flex; gap: 0.4rem; }
+.moment > input { flex: 1 1 5.5rem; min-width: 0; }
+.moment > input:first-child { flex-basis: 7.5rem; }
+.moment > button { flex: none; padding: 0.3rem 0.6rem; }
+.calendar { position: absolute; z-index: 3; top: calc(100% + 0.3rem); left: 0; width: 18.5rem; max-width: calc(100vw - 2.5rem); background: var(--bg); border: 1px solid var(--muted); border-radius: var(--radius); padding: 0.6rem; box-shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 0.2); }
+.calendar-head, .calendar-foot { display: flex; justify-content: space-between; align-items: center; }
+.calendar table { table-layout: fixed; }
+.calendar th { font-size: 0.875rem; font-weight: 600; color: var(--muted); padding: 0.3rem 0; }
+.calendar td { padding: 1px; }
+.calendar button { background: transparent; color: var(--text); border-color: transparent; font-weight: 400; padding: 0.35rem 0.6rem; }
+.calendar td button { width: 100%; padding-inline: 0; text-align: center; }
+.calendar button:hover { background: var(--raised); filter: none; }
+.calendar [aria-current] { border-color: var(--muted); }
+.calendar .calendar-foot button { color: var(--link); }
+.calendar [aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 700; }
 .copy { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-bottom: 0.4rem; }
 .toolbar button { background: transparent; color: var(--text); border-color: transparent; font-weight: 500; font-size: 0.9375rem; padding: 0.25rem 0.55rem; }

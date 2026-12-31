@@ -146,9 +146,12 @@ pub fn Ctx.t(c: Ctx, text: str) -> str {
 /// Translates a text with values in it: `c.tv("Hello {name}", [("name", name)])`.
 pub fn Ctx.tv(c: Ctx, text: str, vars: [(str, str)]) -> str { fill(c.t(text), vars) }
 
+/// A number for people to read, such as "1,234" or "1.234".
+pub fn Ctx.number(c: Ctx, n: i64) -> str { kit.group(n, punctuation(c.locale).thousands) }
+
 /// Translates with a count, available as {n}.
 pub fn Ctx.tn(c: Ctx, one: str, other: str, n: i64) -> str {
-    let count = "$n"
+    let count = c.number(n)
     c.tv(if n == 1 { one } else { other }, [("n", count)])
 }
 

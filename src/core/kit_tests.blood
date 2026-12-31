@@ -24,6 +24,12 @@ test "web and email addresses" {
 
 test "spreadsheet cells cannot be formulas" {
     assert csv_row(["=1+1", "a,b", "say \"hi\"", "ok"]) == "'=1+1,\"a,b\",\"say \"\"hi\"\"\",ok\r\n"
+    assert csv_row(["a,b", "c;d"], ";") == "a,b;\"c;d\"\r\n"
+}
+
+test "large numbers are easy to read" {
+    assert group(0, ",") == "0" && group(999, ",") == "999" && group(-100, ",") == "-100"
+    assert group(1000, ".") == "1.000" && group(1234567, ",") == "1,234,567" && group(-1234, ".") == "-1.234"
 }
 
 test "dates" {

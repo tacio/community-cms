@@ -204,6 +204,22 @@ pub fn field(label: str, name: str, o: FieldOptions = FieldOptions {}) -> html.H
     """
 }
 
+/// A date and time, which `Form.moment` reads. Browsers show their own date field in the language of the
+/// browser, so public/app.js puts one in the language of the site over it.
+pub fn moment(c: cms.Ctx, label: str, name: str, o: FieldOptions = FieldOptions {}) -> html.Html {
+    let words: Vec<(str, str)> = [
+        ("pattern", c.t("mm/dd/yyyy")), ("time", c.t("Time")), ("open", c.t("Open calendar")), ("previous", c.t("Previous month")), ("next", c.t("Next month")),
+        ("today", c.t("Today")), ("clear", c.t("Clear")), ("badDate", c.t("Enter a date such as {date}.")), ("badTime", c.t("Enter a time such as {time}.")),
+    ]
+    markup"""
+    <div class="field" data-moment data-tz="${c.tz}" data-words="${cms.vars_to_json(words)}">
+    <label class="label" for="f-$name">$label</label>
+    <input id="f-$name" type="datetime-local" name="$name" value="${o.value}" ${html.flag("required", o.required)}>
+    ${help_text(o.help)}
+    </div>
+    """
+}
+
 pub fn text_area(label: str, name: str, o: FieldOptions = FieldOptions {}) -> html.Html {
     // Browsers drop the first line break inside a textarea, so one is added.
     markup"""

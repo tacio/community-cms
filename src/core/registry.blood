@@ -3,6 +3,17 @@ namespace cms
 
 pub fn locales() -> Vec<(str, str)> { [("en", "English"), ("pt-BR", "Português (Brasil)")] }
 
+/// How a language writes numbers and spreadsheets. Dates need nothing here: the platform knows them.
+pub struct Punctuation {
+    /// Between groups of three digits.
+    pub thousands: str
+    /// Between the cells of a CSV file. Spreadsheet programs expect ";" where "," marks decimals.
+    pub cells: str
+}
+pub fn punctuation(locale: str) -> Punctuation {
+    if locale == "pt-BR" { Punctuation { thousands: ".", cells: ";" } } else { Punctuation { thousands: ",", cells: "," } }
+}
+
 pub fn core_permissions() -> Vec<Permission> {
     [
         Permission { key: "users.view", label: "See the list of accounts", roles: ["moderator"] },
