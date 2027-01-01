@@ -1,6 +1,7 @@
 # Community CMS
 
 [![Check](https://github.com/tacio/community-cms/actions/workflows/check.yml/badge.svg)](https://github.com/tacio/community-cms/actions/workflows/check.yml)
+[![Community CMS on BloodBuilds](https://bloodbuilds.com/badge/community-cms.svg)](https://bloodbuilds.com/tools/community-cms?ref=badge)
 
 A small website for a community: pages, news, events with attendance confirmation, forum, polls, document library, member directory, org chart and contact form. Each of those is a plugin you can turn off, and you can add your own.
 
